@@ -1,0 +1,51 @@
+#include <string>
+#include <cerrno>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
+
+// Validation per RFC 2812 message grammar
+
+static void validatePort(const std::string& sPort) {
+    if (sPort.empty())
+        throw std::invalid_argument("Port is unspecified. Please provide a port number.");
+
+    errno = 0;
+    char *end = NULL;
+    long lPort = std::strtol(sPort.c_str(), &end, 10);
+    if (end == sPort.c_str() || *end != '\0')
+        throw std::invalid_argument("Port must be a decimal number.");
+    if (errno == ERANGE || lPort < 1024 || lPort > 65535)
+        throw std::out_of_range("Port is out of range [1024, 65535].");
+}
+
+static void validatePass(const std::string& sPass) {
+    if (sPass.empty())
+        throw std::invalid_argument("Password is unspecified. Please provide a password.");
+    if (sPass[0] == ':')
+        throw std::invalid_argument("Password must not lead with a colon.");
+    if (sPass.find_first_of(" \t\n\r\v\f") != std::string::npos)
+        throw std::invalid_argument("Password must not contain whitespace or control characters.");
+    if (sPass.length() > 505)
+        throw std::out_of_range("Password exceeds maximum length of 505 characters.");
+}
+
+int main(int ac, char **av) {
+    if (ac != 3) {
+        std::cerr << "Usage: " << av[0] << " <port> <password>" << std::endl;
+        return 1;
+    }
+
+    std::string port(av[1]),
+                pass(av[2]);
+
+    try {
+        validatePort(port);
+        validatePass(pass);
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << std::endl;
+        return 1;
+    }
+
+    return 0;
+}
