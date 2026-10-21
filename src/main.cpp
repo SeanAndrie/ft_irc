@@ -1,12 +1,26 @@
+#include "../includes/Server.hpp"
+
 #include <string>
 #include <cerrno>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 
-// Validation per RFC 2812 message grammar
+/* Validation per RFC 2812 message grammar
+ *
+ * Generally must be non-empty
+ *
+ * Port:
+ *  - Decimal
+ *  - Permitted range [1024, 65535]
+ *
+ * Pass:
+ *  - No leading colon (:)
+ *  - No whitespace or control characters
+ *  - Must <= 505 characters
+*/
 
-static void validatePort(const std::string& sPort) {
+static void parsePort(const std::string& sPort, int& iPort) {
     if (sPort.empty())
         throw std::invalid_argument("Port is unspecified. Please provide a port number.");
 
@@ -17,6 +31,8 @@ static void validatePort(const std::string& sPort) {
         throw std::invalid_argument("Port must be a decimal number.");
     if (errno == ERANGE || lPort < 1024 || lPort > 65535)
         throw std::out_of_range("Port is out of range [1024, 65535].");
+
+    iPort = lPort;
 }
 
 static void validatePass(const std::string& sPass) {
@@ -36,12 +52,16 @@ int main(int ac, char **av) {
         return 1;
     }
 
-    std::string port(av[1]),
+    std::string sPort(av[1]),
                 pass(av[2]);
+    int port;
 
     try {
-        validatePort(port);
+        parsePort(sPort, port);
         validatePass(pass);
+
+        Server s(port, pass);
+        s.init();
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << std::endl;
         return 1;
