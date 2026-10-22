@@ -23,6 +23,7 @@ private:
 
     int fd_;
     struct sockaddr_in addr_;
+
     Status status_;
 
     Server( const Server& other );
