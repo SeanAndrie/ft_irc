@@ -5,7 +5,7 @@ CFLAGS := -Wall -Werror -Wextra -std=c++98 -Iincludes
 SRC_DIR := src
 OBJ_DIR := obj
 
-SRCS := $(addprefix $(SRC_DIR)/, main.cpp Server.cpp)
+SRCS := $(addprefix $(SRC_DIR)/, main.cpp Server.cpp Client.cpp)
 OBJS := $(SRCS:$(SRC_DIR)/%.cpp=$(OBJ_DIR)/%.o)
 
 all: $(NAME)
