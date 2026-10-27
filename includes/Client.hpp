@@ -56,6 +56,21 @@ public:
     void setPassFlag( void );
     void setNickFlag( void );
 
+    // Buffer Management
+    std::string& getInBuffer( void );
+    std::string& getOutBuffer( void );
+    const std::string& getInBuffer( void ) const;
+    const std::string& getOutBuffer( void ) const;
+
+    void appendInBuffer( const std::string& data );
+    void appendOutBuffer( const std::string& data );
+
+    void clearInBuffer( void );
+    void clearOutBuffer( void );
+
+    void eraseInBuffer( std::size_t pos, std::size_t len );
+    void eraseOutBuffer( std::size_t pos, std::size_t len );
+
 };
 
 #endif

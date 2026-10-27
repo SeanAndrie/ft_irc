@@ -5,8 +5,11 @@
 
 # include <map>
 # include <vector>
-# include <poll.h>
 # include <string>
+# include <cctype>
+# include <poll.h>
+# include <sstream>
+# include <algorithm>
 # include <netinet/in.h>
 
 class Server {
@@ -26,6 +29,9 @@ private:
 
     Status status_;
 
+    std::map<int, Client*> clients_;
+    std::vector<struct pollfd> pfds_;
+
     Server( const Server& other );
     Server& operator=( const Server& other );
 
@@ -33,12 +39,22 @@ private:
     void listen( void );
     void socket( void );
 
+    void removeClient( int fd );
+
+    void processMessages( Client* cli, std::vector<int>& toRemove );
+    void handleCommand( Client* cli, std::string& raw, std::vector<int>& toRemove );
+
+    void handleClientConn( void );
+    void handleClientRead( int fd, std::vector<int>& toRemove );
+    void handleClientWrite( int fd, std::vector<int>& toRemove );
+
 public:
     Server( void );
     ~Server( void );
     Server( int port, const std::string& pass );
 
     void init( void );
+    void start( void );
 
 };
 

@@ -7,17 +7,17 @@
 #include <stdexcept>
 
 /* Validation per RFC 2812 message grammar
- *
- * Generally must be non-empty
- *
- * Port:
- *  - Decimal
- *  - Permitted range [1024, 65535]
- *
- * Pass:
- *  - No leading colon (:)
- *  - No whitespace or control characters
- *  - Must <= 505 characters
+**
+** Generally must be non-empty
+**
+** Port:
+**  - Decimal
+**  - Permitted range [1024, 65535]
+**
+** Pass:
+**  - No leading colon (:)
+**  - No whitespace or control characters
+**  - Must <= 505 characters
 */
 
 static void parsePort(const std::string& sPort, int& iPort) {
@@ -54,14 +54,15 @@ int main(int ac, char **av) {
 
     std::string sPort(av[1]),
                 pass(av[2]);
-    int port;
+    int iPort;
 
     try {
-        parsePort(sPort, port);
+        parsePort(sPort, iPort);
         validatePass(pass);
 
-        Server s(port, pass);
+        Server s(iPort, pass);
         s.init();
+        s.start();
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << std::endl;
         return 1;
