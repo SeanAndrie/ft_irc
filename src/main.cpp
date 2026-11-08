@@ -2,6 +2,7 @@
 
 #include <string>
 #include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -23,6 +24,9 @@
 static void parsePort(const std::string& sPort, int& iPort) {
     if (sPort.empty())
         throw std::invalid_argument("Port is unspecified. Please provide a port number.");
+
+    if (sPort.find_first_of(" \n\r") != std::string::npos)
+        throw std::invalid_argument("Port must not include spaces");
 
     errno = 0;
     char *end = NULL;
@@ -47,6 +51,9 @@ static void validatePass(const std::string& sPass) {
 }
 
 int main(int ac, char **av) {
+    // A send() to a closed peer must not terminate the server
+    std::signal(SIGPIPE, SIG_IGN);
+
     if (ac != 3) {
         std::cerr << "Usage: " << av[0] << " <port> <password>" << std::endl;
         return 1;

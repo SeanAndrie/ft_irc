@@ -25,30 +25,42 @@ private:
 
     unsigned int regFlags_;
     bool isOperator_;
+    bool closing_;
+    bool welcomed_;
 
     Client( const Client& other );
     Client& operator=( const Client& other );
 
 public:
     Client( void );
+    Client( int fd, const std::string& addr );
     ~Client( void );
-    Client( int fd );
 
     // Getters
     int getFildes( void ) const;
     bool isOperator( void ) const;
     bool isRegistered( void ) const;
+    bool isClosing( void ) const;
+    bool isWelcomed( void ) const;
 
-    const std::string& getAddr( void  ) const;
+    bool hasNick( void ) const;
+    bool hasUser( void ) const;
+    bool hasPass( void ) const;
+
+    const std::string& getAddr( void ) const;
     const std::string& getUserName( void ) const;
     const std::string& getNickName( void ) const;
     const std::string& getRealName( void ) const;
 
+    std::string getPrefix( void ) const;
+
     // Setters
     void setFildes( int fd );
     void setOperator( bool state );
+    void setClosing( bool state );
+    void setWelcomed( bool state );
 
-    void setRealName( const std::string& realName);
+    void setRealName( const std::string& realName );
     void setUserName( const std::string& userName );
     void setNickName( const std::string& nickName );
 

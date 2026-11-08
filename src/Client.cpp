@@ -1,11 +1,4 @@
 #include "../includes/Client.hpp"
-#include <cerrno>
-#include <cstring>
-#include <stdexcept>
-#include <arpa/inet.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
 
 Client::Client(void)
     : fd_(-1)
@@ -16,34 +9,23 @@ Client::Client(void)
     , inBuffer_("")
     , outBuffer_("")
     , regFlags_(NONE)
-    , isOperator_(false) {
+    , isOperator_(false)
+    , closing_(false)
+    , welcomed_(false) {
 }
 
-Client::Client(int fd)
+Client::Client(int fd, const std::string& addr)
     : fd_(fd)
-    , addr_("")
+    , addr_(addr)
     , userName_("")
     , nickName_("")
     , realName_("")
     , inBuffer_("")
     , outBuffer_("")
     , regFlags_(NONE)
-    , isOperator_(false) {
-
-    struct sockaddr_in sckAddr;
-    char strAddr[INET_ADDRSTRLEN];
-    socklen_t addrLen = sizeof(sckAddr);
-
-    // Gets the peer address of the socket file descriptor
-    // and store it as a network address structure
-    if (::getpeername(fd_, (struct sockaddr *)&sckAddr, &addrLen) == -1)
-        throw std::runtime_error("Client: socket: " + std::string(strerror(errno)));
-
-    // Converts the network address structure to its string representation
-    if (::inet_ntop(AF_INET, &sckAddr.sin_addr, strAddr, sizeof(strAddr)) == NULL)
-        throw std::runtime_error("Client: socket: " + std::string(strerror(errno)));
-
-    addr_ = std::string(strAddr);
+    , isOperator_(false)
+    , closing_(false)
+    , welcomed_(false) {
 }
 
 Client::~Client(void) {}
@@ -56,14 +38,29 @@ bool Client::isRegistered(void) const {
     return (regFlags_ & (PASS | NICK | USER)) == (PASS | NICK | USER);
 }
 
+bool Client::isClosing(void) const { return closing_; }
+bool Client::isWelcomed(void) const { return welcomed_; }
+
+bool Client::hasNick(void) const { return (regFlags_ & NICK) != 0; }
+bool Client::hasUser(void) const { return (regFlags_ & USER) != 0; }
+bool Client::hasPass(void) const { return (regFlags_ & PASS) != 0; }
+
 const std::string& Client::getAddr(void) const { return addr_; }
 const std::string& Client::getRealName(void) const { return realName_; }
 const std::string& Client::getUserName(void) const { return userName_; }
 const std::string& Client::getNickName(void) const { return nickName_; }
 
+std::string Client::getPrefix(void) const {
+    std::string nick = nickName_.empty() ? "*" : nickName_;
+    std::string user = userName_.empty() ? "~" : userName_;
+    return nick + "!" + user + "@" + addr_;
+}
+
 // Setters
 void Client::setFildes(int fd) { fd_ = fd; }
 void Client::setOperator(bool state) { isOperator_ = state; }
+void Client::setClosing(bool state) { closing_ = state; }
+void Client::setWelcomed(bool state) { welcomed_ = state; }
 
 void Client::setUserFlag(void) { regFlags_ |= USER; }
 void Client::setNickFlag(void) { regFlags_ |= NICK; }
