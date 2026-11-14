@@ -1,4 +1,4 @@
-*This project has been created as part of the 42 curriculum by seang, mtangalv, and nnasser.*
+*This project has been created as part of the 42 curriculum by sgadinga, mtangalv, and nanasser.*
 
 # ft_irc
 
