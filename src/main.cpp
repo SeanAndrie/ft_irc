@@ -2,27 +2,31 @@
 
 #include <string>
 #include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 
 /* Validation per RFC 2812 message grammar
- *
- * Generally must be non-empty
- *
- * Port:
- *  - Decimal
- *  - Permitted range [1024, 65535]
- *
- * Pass:
- *  - No leading colon (:)
- *  - No whitespace or control characters
- *  - Must <= 505 characters
+**
+** Generally must be non-empty
+**
+** Port:
+**  - Decimal
+**  - Permitted range [1024, 65535]
+**
+** Pass:
+**  - No leading colon (:)
+**  - No whitespace or control characters
+**  - Must <= 505 characters
 */
 
 static void parsePort(const std::string& sPort, int& iPort) {
     if (sPort.empty())
         throw std::invalid_argument("Port is unspecified. Please provide a port number.");
+
+    if (sPort.find_first_of(" \n\r") != std::string::npos)
+        throw std::invalid_argument("Port must not include spaces");
 
     errno = 0;
     char *end = NULL;
@@ -47,6 +51,9 @@ static void validatePass(const std::string& sPass) {
 }
 
 int main(int ac, char **av) {
+    // A send() to a closed peer must not terminate the server
+    std::signal(SIGPIPE, SIG_IGN);
+
     if (ac != 3) {
         std::cerr << "Usage: " << av[0] << " <port> <password>" << std::endl;
         return 1;
@@ -54,14 +61,15 @@ int main(int ac, char **av) {
 
     std::string sPort(av[1]),
                 pass(av[2]);
-    int port;
+    int iPort;
 
     try {
-        parsePort(sPort, port);
+        parsePort(sPort, iPort);
         validatePass(pass);
 
-        Server s(port, pass);
+        Server s(iPort, pass);
         s.init();
+        s.start();
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << std::endl;
         return 1;

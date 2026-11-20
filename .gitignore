@@ -1,0 +1,11 @@
+# Build artifacts
+/ircserv
+/obj/
+*.o
+
+# 42 subject
+/ft_irc-subject.pdf
+
+# Python test cache
+__pycache__/
+*.pyc
