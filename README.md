@@ -8,16 +8,18 @@
 connections from standard IRC clients, handles the RFC 2812 message framing,
 and implements the registration handshake (`PASS`, `NICK`, `USER`), `QUIT`,
 `PING`/`PONG`, and the basic informational commands a client needs to connect
-(`CAP`, `MOTD`, `LUSERS`, `VERSION`, `WHO`, `WHOIS`).
+(`CAP`, `MOTD`, `LUSERS`, `VERSION`, `WHO`, `WHOIS`). It also supports channel
+membership and messaging (`JOIN`, `PART`, `PRIVMSG`, `NOTICE`) and channel
+operator features (`KICK`, `INVITE`, `TOPIC`, `MODE`).
 
 The server is single-threaded and event-driven: one `poll()` call drives the
 listening socket, every client read and every client write. All sockets are
 non-blocking, no forking is used, and `errno` is never consulted after a
 `recv()` or `send()`.
 
-Channel support (`JOIN`/`PART`/`PRIVMSG`/`NOTICE` and the operator commands
-`KICK`, `INVITE`, `TOPIC`, `MODE`) is the next milestone and is not implemented
-yet.
+Channel modes implemented are invite-only (`i`), topic restriction (`t`),
+channel key (`k`), operator status (`o`), and user limit (`l`). Channel names
+are case-insensitive, and clients receive the channel member list when joining.
 
 ## Instructions
 
@@ -49,7 +51,8 @@ USER alice 0 * :Alice
 ```
 
 Other Makefile rules: `make clean`, `make fclean`, `make re`, and
-`make test` (runs the Python socket test suite in `tests/`).
+`make test` (runs the Python socket test suite in `tests/`, including channel
+membership, messaging, permissions, and mode checks).
 
 ## Resources
 

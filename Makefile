@@ -5,9 +5,9 @@ CFLAGS := -Wall -Werror -Wextra -std=c++98 -Iincludes
 SRC_DIR := src
 OBJ_DIR := obj
 
-SRCS := $(addprefix $(SRC_DIR)/, main.cpp Server.cpp Client.cpp Message.cpp)
+SRCS := $(addprefix $(SRC_DIR)/, main.cpp Server.cpp Client.cpp Channel.cpp Message.cpp)
 OBJS := $(SRCS:$(SRC_DIR)/%.cpp=$(OBJ_DIR)/%.o)
-HDRS := includes/Client.hpp includes/Server.hpp includes/Message.hpp
+HDRS := includes/Client.hpp includes/Channel.hpp includes/Server.hpp includes/Message.hpp
 
 all: $(NAME)
 

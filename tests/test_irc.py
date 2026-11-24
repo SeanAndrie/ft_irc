@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Socket-level tests for the ft_irc registration milestone.
+"""Socket-level tests for the ft_irc server.
 
 Usage: python3 tests/test_irc.py ./ircserv
 """
@@ -52,6 +52,14 @@ class Client:
             needle = needle.encode()
         deadline = time.time() + timeout
         while needle not in self.buf:
+            self._fill(deadline)
+        return self.buf
+
+    def expect_after(self, needle, previous_length, timeout=2.0):
+        if isinstance(needle, str):
+            needle = needle.encode()
+        deadline = time.time() + timeout
+        while needle not in self.buf[previous_length:]:
             self._fill(deadline)
         return self.buf
 
@@ -290,6 +298,157 @@ def test_motd_lusers_version(port):
     c.close()
 
 
+def test_channel_join_messages_and_part(port):
+    alice = register(port, "alice")
+    bob = register(port, "bob")
+
+    alice.send("JOIN #room\r\n")
+    alice.expect(" 353 alice = #room :@alice")
+    alice.expect(" 366 alice #room ")
+
+    bob.send("JOIN #ROOM\r\n")
+    bob.expect(":bob!bob@127.0.0.1 JOIN :#room")
+    alice.expect(":bob!bob@127.0.0.1 JOIN :#room")
+
+    alice.send("PRIVMSG #room :hello channel\r\n")
+    bob.expect(":alice!alice@127.0.0.1 PRIVMSG #room :hello channel")
+    bob.send("NOTICE #room :quiet hello\r\n")
+    alice.expect(":bob!bob@127.0.0.1 NOTICE #room :quiet hello")
+
+    bob.send("PRIVMSG alice :private hello\r\n")
+    alice.expect(":bob!bob@127.0.0.1 PRIVMSG alice :private hello")
+
+    bob.send("PART #room :goodbye\r\n")
+    bob.expect(":bob!bob@127.0.0.1 PART #room :goodbye")
+    alice.expect(":bob!bob@127.0.0.1 PART #room :goodbye")
+    bob.send("PRIVMSG #room :not a member\r\n")
+    bob.expect(" 404 ")
+
+    alice.close()
+    bob.close()
+
+
+def test_channel_modes_invite_topic_and_kick(port):
+    alice = register(port, "alice")
+    bob = register(port, "bob")
+    carol = register(port, "carol")
+
+    alice.send("JOIN #secure\r\n")
+    alice.expect(" 353 ")
+    alice.send("MODE #secure +itkl secret 2\r\n")
+    alice.expect(" MODE #secure +itkl secret 2")
+    alice.send("TOPIC #secure :operators only\r\n")
+    alice.expect(" TOPIC #secure :operators only")
+
+    bob.send("JOIN #secure secret\r\n")
+    bob.expect(" 473 ")
+    alice.send("INVITE bob #secure\r\n")
+    alice.expect(" 341 alice bob #secure")
+    bob.expect(":alice!alice@127.0.0.1 INVITE bob :#secure")
+
+    bob.send("JOIN #secure wrong\r\n")
+    bob.expect(" 475 ")
+    bob.send("JOIN #secure secret\r\n")
+    bob.expect(":bob!bob@127.0.0.1 JOIN :#secure")
+    alice.expect(":bob!bob@127.0.0.1 JOIN :#secure")
+
+    previous_length = len(bob.buf)
+    bob.send("INVITE carol #secure\r\n")
+    bob.expect_after(" 482 ", previous_length)
+    previous_length = len(bob.buf)
+    bob.send("TOPIC #secure :unauthorized\r\n")
+    bob.expect_after(" 482 ", previous_length)
+    previous_length = len(bob.buf)
+    bob.send("KICK #secure alice :unauthorized\r\n")
+    bob.expect_after(" 482 ", previous_length)
+
+    alice.send("MODE #secure +o bob\r\n")
+    alice.expect(" MODE #secure +o bob")
+    bob.expect(" MODE #secure +o bob")
+    bob.send("TOPIC #secure :bob is operator\r\n")
+    bob.expect(" TOPIC #secure :bob is operator")
+    alice.expect(" TOPIC #secure :bob is operator")
+
+    alice.send("MODE #secure -o bob\r\n")
+    alice.expect(" MODE #secure -o bob")
+    bob.expect(" MODE #secure -o bob")
+    previous_length = len(bob.buf)
+    bob.send("KICK #secure alice :not an operator\r\n")
+    bob.expect_after(" 482 ", previous_length)
+    alice.send("MODE #secure +o bob\r\n")
+    alice.expect(" MODE #secure +o bob")
+    bob.expect(" MODE #secure +o bob")
+
+    alice.send("INVITE carol #secure\r\n")
+    alice.expect(" 341 alice carol #secure")
+    carol.expect(" INVITE carol :#secure")
+    carol.send("JOIN #secure secret\r\n")
+    carol.expect(" 471 ")
+    carol.send("MODE #secure\r\n")
+    carol.expect(" 324 carol #secure +itkl * 2")
+
+    alice.send("MODE #secure -itkl\r\n")
+    alice.expect(" MODE #secure -itkl")
+    carol.send("JOIN #secure\r\n")
+    carol.expect(":carol!carol@127.0.0.1 JOIN :#secure")
+
+    bob.send("KICK #secure alice :removed\r\n")
+    bob.expect(":bob!bob@127.0.0.1 KICK #secure alice :removed")
+    alice.expect(":bob!bob@127.0.0.1 KICK #secure alice :removed")
+    carol.close()
+    bob.close()
+    alice.close()
+
+
+def test_channel_topic_mode_query_and_join_zero(port):
+    alice = register(port, "alice")
+    bob = register(port, "bob")
+    alice.send("JOIN #one,#two\r\n")
+    alice.expect(" 366 alice #one ")
+    alice.expect(" 366 alice #two ")
+    bob.send("JOIN #one\r\n")
+    bob.expect(" 366 bob #one ")
+
+    alice.send("MODE #one\r\n")
+    alice.expect(" 324 alice #one +")
+    alice.send("TOPIC #one :first topic\r\n")
+    alice.expect(" TOPIC #one :first topic")
+    bob.send("TOPIC #one\r\n")
+    bob.expect(" 332 bob #one :first topic")
+
+    alice.send("JOIN 0\r\n")
+    bob.expect(":alice!alice@127.0.0.1 PART #one :Leaving all channels")
+    alice.send("JOIN #one\r\n")
+    alice.expect(" 366 alice #one ")
+
+    alice.close()
+    bob.close()
+
+
+def test_channel_nick_quit_and_operator_cleanup(port):
+    alice = register(port, "alice")
+    bob = register(port, "bob")
+
+    alice.send("JOIN #events\r\n")
+    alice.expect(" 366 alice #events ")
+    bob.send("JOIN #events\r\n")
+    bob.expect(" 366 bob #events ")
+    alice.send("MODE #events +t\r\n")
+    alice.expect(" MODE #events +t")
+
+    alice.send("NICK alice2\r\n")
+    alice.expect(":alice!alice@127.0.0.1 NICK :alice2")
+    bob.expect(":alice!alice@127.0.0.1 NICK :alice2")
+    alice.send("QUIT :goodbye\r\n")
+    alice.expect_eof()
+    bob.expect(":alice2!alice@127.0.0.1 QUIT :goodbye")
+
+    bob.send("TOPIC #events :operator transferred\r\n")
+    bob.expect(":bob!bob@127.0.0.1 TOPIC #events :operator transferred")
+    alice.close()
+    bob.close()
+
+
 TESTS = [
     test_registration,
     test_wrong_password,
@@ -308,6 +467,10 @@ TESTS = [
     test_quit,
     test_eof_with_pending_command,
     test_motd_lusers_version,
+    test_channel_join_messages_and_part,
+    test_channel_modes_invite_topic_and_kick,
+    test_channel_nick_quit_and_operator_cleanup,
+    test_channel_topic_mode_query_and_join_zero,
 ]
 
 

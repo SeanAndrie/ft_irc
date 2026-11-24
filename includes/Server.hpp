@@ -2,6 +2,7 @@
 # define SERVER_HPP
 
 # include "../includes/Client.hpp"
+# include "../includes/Channel.hpp"
 # include "../includes/Message.hpp"
 
 # include <map>
@@ -32,6 +33,7 @@ private:
 
     std::map<int, Client*> clients_;
     std::map<std::string, Client*> nicks_;
+    std::map<std::string, Channel*> channels_;
     std::map<std::string, Handler> handlers_;
     std::vector<struct pollfd> pfds_;
 
@@ -65,6 +67,14 @@ private:
     void releaseNick( Client& cli );
     void maybeWelcome( Client& cli );
 
+    // Channel helpers
+    Channel* findChannel( const std::string& name );
+    bool isValidChannelName( const std::string& name ) const;
+    void broadcast( Channel& channel, const std::string& line, const Client* except );
+    void sendNames( Channel& channel, Client& cli );
+    void removeFromChannel( const std::string& key, Client& cli );
+    void removeFromAllChannels( Client& cli, const std::string& reason, bool announce );
+
     // Replies
     std::string target( const Client& cli ) const;
     void numeric( Client& cli, const std::string& code, const std::string& text );
@@ -83,6 +93,14 @@ private:
     void cmdVersion( Client& cli, const Message& msg );
     void cmdWho( Client& cli, const Message& msg );
     void cmdWhois( Client& cli, const Message& msg );
+    void cmdJoin( Client& cli, const Message& msg );
+    void cmdPart( Client& cli, const Message& msg );
+    void cmdPrivmsg( Client& cli, const Message& msg );
+    void cmdNotice( Client& cli, const Message& msg );
+    void cmdKick( Client& cli, const Message& msg );
+    void cmdInvite( Client& cli, const Message& msg );
+    void cmdTopic( Client& cli, const Message& msg );
+    void cmdNames( Client& cli, const Message& msg );
 
 public:
     Server( void );

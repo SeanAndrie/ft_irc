@@ -1,11 +1,13 @@
 #include "../includes/Server.hpp"
 
 #include <cerrno>
+#include <cctype>
 #include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <arpa/inet.h>
 #include <sys/types.h>
@@ -36,6 +38,40 @@ std::string toUpper(const std::string& str) {
     return out;
 }
 
+std::vector<std::string> splitComma(const std::string& value) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (start <= value.size()) {
+        std::size_t comma = value.find(',', start);
+        if (comma == std::string::npos)
+            comma = value.size();
+        parts.push_back(value.substr(start, comma - start));
+        if (comma == value.size())
+            break ;
+        start = comma + 1;
+    }
+    return parts;
+}
+
+bool parsePositiveSize(const std::string& value, std::size_t& result) {
+    if (value.empty())
+        return false;
+    std::size_t parsed = 0;
+    for (std::size_t i = 0; i < value.size(); i++) {
+        unsigned char c = static_cast<unsigned char>(value[i]);
+        if (!std::isdigit(c))
+            return false;
+        std::size_t digit = static_cast<std::size_t>(c - '0');
+        if (parsed > (std::numeric_limits<std::size_t>::max() - digit) / 10)
+            return false;
+        parsed = parsed * 10 + digit;
+    }
+    if (parsed == 0)
+        return false;
+    result = parsed;
+    return true;
+}
+
 } // namespace
 
 Server::Server(void)
@@ -62,6 +98,9 @@ Server::~Server(void) {
         delete it->second;
     }
     clients_.clear();
+    for (std::map<std::string, Channel*>::iterator it = channels_.begin(); it != channels_.end(); ++it)
+        delete it->second;
+    channels_.clear();
     if (fd_ != -1) {
         ::close(fd_);
         fd_ = -1;
@@ -133,11 +172,100 @@ void Server::registerHandlers(void) {
     handlers_["VERSION"] = &Server::cmdVersion;
     handlers_["WHO"] = &Server::cmdWho;
     handlers_["WHOIS"] = &Server::cmdWhois;
+    handlers_["JOIN"] = &Server::cmdJoin;
+    handlers_["PART"] = &Server::cmdPart;
+    handlers_["PRIVMSG"] = &Server::cmdPrivmsg;
+    handlers_["NOTICE"] = &Server::cmdNotice;
+    handlers_["KICK"] = &Server::cmdKick;
+    handlers_["INVITE"] = &Server::cmdInvite;
+    handlers_["TOPIC"] = &Server::cmdTopic;
+    handlers_["NAMES"] = &Server::cmdNames;
 }
 
 Client* Server::findClient(int fd) {
     std::map<int, Client*>::iterator it = clients_.find(fd);
     return it == clients_.end() ? NULL : it->second;
+}
+
+Channel* Server::findChannel(const std::string& name) {
+    std::map<std::string, Channel*>::iterator it = channels_.find(toIrcLower(name));
+    return it == channels_.end() ? NULL : it->second;
+}
+
+bool Server::isValidChannelName(const std::string& name) const {
+    if (name.size() < 2 || name.size() > 50 || (name[0] != '#' && name[0] != '&'))
+        return false;
+    for (std::size_t i = 1; i < name.size(); i++) {
+        unsigned char c = static_cast<unsigned char>(name[i]);
+        if (c <= 32 || c == 127 || c == ',' || c == ':')
+            return false;
+    }
+    return true;
+}
+
+void Server::broadcast(Channel& channel, const std::string& line, const Client* except) {
+    const std::map<int, Client*>& members = channel.getMembers();
+    for (std::map<int, Client*>::const_iterator it = members.begin(); it != members.end(); ++it) {
+        if (it->second != except)
+            queue(*it->second, line);
+    }
+}
+
+void Server::sendNames(Channel& channel, Client& cli) {
+    const std::map<int, Client*>& members = channel.getMembers();
+    std::string line = ":" + name_ + " 353 " + target(cli) + " = "
+        + channel.getName() + " :";
+    for (std::map<int, Client*>::const_iterator it = members.begin(); it != members.end(); ++it) {
+        std::string nick = (channel.isOperator(it->first) ? "@" : "")
+            + it->second->getNickName();
+        std::size_t extra = nick.size() + (line[line.size() - 1] == ':' ? 0 : 1);
+        if (line.size() + extra > MAX_LINE) {
+            queue(cli, line + "\r\n");
+            line = ":" + name_ + " 353 " + target(cli) + " = "
+                + channel.getName() + " :";
+        }
+        if (line[line.size() - 1] != ':')
+            line += " ";
+        line += nick;
+    }
+    queue(cli, line + "\r\n");
+    numeric(cli, "366", channel.getName() + " :End of /NAMES list.");
+}
+
+void Server::removeFromChannel(const std::string& key, Client& cli) {
+    std::map<std::string, Channel*>::iterator it = channels_.find(key);
+    if (it == channels_.end())
+        return ;
+    Channel* channel = it->second;
+    if (!channel->removeMember(cli.getFildes()))
+        return ;
+    if (channel->isEmpty()) {
+        delete channel;
+        channels_.erase(it);
+        return ;
+    }
+    channel->promoteFirstMember();
+}
+
+void Server::removeFromAllChannels(Client& cli, const std::string& reason, bool announce) {
+    for (std::map<std::string, Channel*>::iterator it = channels_.begin(); it != channels_.end();) {
+        Channel* channel = it->second;
+        channel->removeInvitation(cli.getFildes());
+        if (channel->hasMember(cli.getFildes())) {
+            if (announce)
+                broadcast(*channel, ":" + cli.getPrefix() + " QUIT :" + reason + "\r\n", &cli);
+            channel->removeMember(cli.getFildes());
+            if (channel->isEmpty()) {
+                delete channel;
+                std::map<std::string, Channel*>::iterator doomed = it;
+                ++it;
+                channels_.erase(doomed);
+                continue ;
+            }
+            channel->promoteFirstMember();
+        }
+        ++it;
+    }
 }
 
 void Server::setPollEvents(int fd, short events, bool enable) {
@@ -321,6 +449,7 @@ void Server::removeClient(int fd) {
     bool tracked = false;
     std::map<int, Client*>::iterator it = clients_.find(fd);
     if (it != clients_.end()) {
+        removeFromAllChannels(*it->second, "Connection closed", !it->second->isClosing());
         releaseNick(*it->second);
         delete it->second;
         clients_.erase(it);
@@ -459,8 +588,24 @@ void Server::cmdNick(Client& cli, const Message& msg) {
     claimNick(cli, nick);
     cli.setNickFlag();
 
-    if (wasWelcomed && !oldNick.empty() && toIrcLower(oldNick) != key)
-        queue(cli, ":" + oldPrefix + " NICK :" + nick + "\r\n");
+    if (wasWelcomed && !oldNick.empty() && toIrcLower(oldNick) != key) {
+        std::string line = ":" + oldPrefix + " NICK :" + nick + "\r\n";
+        std::set<int> notified;
+        for (std::map<std::string, Channel*>::iterator channelIt = channels_.begin();
+            channelIt != channels_.end(); ++channelIt) {
+            Channel* channel = channelIt->second;
+            if (!channel->hasMember(cli.getFildes()))
+                continue ;
+            const std::map<int, Client*>& members = channel->getMembers();
+            for (std::map<int, Client*>::const_iterator memberIt = members.begin();
+                memberIt != members.end(); ++memberIt) {
+                if (notified.insert(memberIt->first).second)
+                    queue(*memberIt->second, line);
+            }
+        }
+        if (notified.find(cli.getFildes()) == notified.end())
+            queue(cli, line);
+    }
 
     maybeWelcome(cli);
 }
@@ -487,6 +632,7 @@ void Server::cmdQuit(Client& cli, const Message& msg) {
     std::string reason = msg.params.empty() ? "Client quit" : msg.params[0];
     std::string nick = cli.getNickName().empty() ? "*" : cli.getNickName();
 
+    removeFromAllChannels(cli, reason, true);
     queue(cli, "ERROR :Closing Link: " + nick + " (" + cli.getAddr()
         + ") [Quit: " + reason + "]\r\n");
     scheduleClose(cli);
@@ -525,7 +671,161 @@ void Server::cmdMode(Client& cli, const Message& msg) {
 
     const std::string& t = msg.params[0];
     if (!t.empty() && (t[0] == '#' || t[0] == '&' || t[0] == '+' || t[0] == '!')) {
-        numeric(cli, "403", t + " :No such channel");
+        Channel* channel = findChannel(t);
+        if (!channel) {
+            numeric(cli, "403", t + " :No such channel");
+            return ;
+        }
+        if (msg.params.size() < 2) {
+            std::string modes = "+";
+            std::string args;
+            if (channel->isInviteOnly())
+                modes += "i";
+            if (channel->isTopicRestricted())
+                modes += "t";
+            if (!channel->getKey().empty()) {
+                modes += "k";
+                if (channel->hasMember(cli.getFildes()))
+                    args += " " + channel->getKey();
+                else
+                    args += " *";
+            }
+            if (channel->hasLimit()) {
+                std::ostringstream limit;
+                limit << channel->getUserLimit();
+                modes += "l";
+                args += " " + limit.str();
+            }
+            numeric(cli, "324", channel->getName() + " " + modes + args);
+            return ;
+        }
+        if (!channel->hasMember(cli.getFildes())) {
+            numeric(cli, "442", channel->getName() + " :You're not on that channel");
+            return ;
+        }
+        if (!channel->isOperator(cli.getFildes())) {
+            numeric(cli, "482", channel->getName() + " :You're not channel operator");
+            return ;
+        }
+
+        const std::string& modeString = msg.params[1];
+        bool adding = true;
+        bool haveSign = false;
+        std::size_t argIndex = 2;
+        std::string changed;
+        std::string modeArgs;
+        char lastSign = '\0';
+        for (std::size_t i = 0; i < modeString.size(); i++) {
+            char mode = modeString[i];
+            if (mode == '+' || mode == '-') {
+                adding = mode == '+';
+                haveSign = true;
+                continue ;
+            }
+            if (!haveSign) {
+                numeric(cli, "472", std::string(1, mode) + " :is unknown mode char to me for " + channel->getName());
+                continue ;
+            }
+
+            if (mode == 'i' || mode == 't') {
+                bool oldState = mode == 'i' ? channel->isInviteOnly() : channel->isTopicRestricted();
+                if (oldState == adding)
+                    continue ;
+                if (mode == 'i')
+                    channel->setInviteOnly(adding);
+                else
+                    channel->setTopicRestricted(adding);
+            } else if (mode == 'k') {
+                if (adding) {
+                    if (argIndex >= msg.params.size()) {
+                        numeric(cli, "461", "MODE :Not enough parameters");
+                        continue ;
+                    }
+                    std::string key = msg.params[argIndex++];
+                    if (key.empty() || key.find_first_of(" \r\n") != std::string::npos) {
+                        numeric(cli, "696", channel->getName() + " k " + key + " :Invalid mode parameter");
+                        continue ;
+                    }
+                    if (channel->getKey() == key)
+                        continue ;
+                    channel->setKey(key);
+                    if (!modeArgs.empty())
+                        modeArgs += " ";
+                    modeArgs += key;
+                } else {
+                    if (channel->getKey().empty())
+                        continue ;
+                    channel->setKey("");
+                }
+            } else if (mode == 'l') {
+                if (adding) {
+                    if (argIndex >= msg.params.size()) {
+                        numeric(cli, "461", "MODE :Not enough parameters");
+                        continue ;
+                    }
+                    std::size_t limit = 0;
+                    const std::string& value = msg.params[argIndex++];
+                    if (!parsePositiveSize(value, limit)) {
+                        numeric(cli, "696", channel->getName() + " l " + value + " :Invalid mode parameter");
+                        continue ;
+                    }
+                    if (channel->hasLimit() && channel->getUserLimit() == limit)
+                        continue ;
+                    channel->setUserLimit(limit);
+                    if (!modeArgs.empty())
+                        modeArgs += " ";
+                    std::ostringstream limitText;
+                    limitText << limit;
+                    modeArgs += limitText.str();
+                } else {
+                    if (!channel->hasLimit())
+                        continue ;
+                    channel->clearUserLimit();
+                }
+            } else if (mode == 'o') {
+                if (argIndex >= msg.params.size()) {
+                    numeric(cli, "461", "MODE :Not enough parameters");
+                    continue ;
+                }
+                const std::string& nick = msg.params[argIndex++];
+                std::map<std::string, Client*>::iterator targetIt = nicks_.find(toIrcLower(nick));
+                if (targetIt == nicks_.end()) {
+                    numeric(cli, "401", nick + " :No such nick/channel");
+                    continue ;
+                }
+                Client* targetClient = targetIt->second;
+                if (!channel->hasMember(targetClient->getFildes())) {
+                    numeric(cli, "441", nick + " " + channel->getName()
+                        + " :They aren't on that channel");
+                    continue ;
+                }
+                if (channel->isOperator(targetClient->getFildes()) == adding)
+                    continue ;
+                channel->setOperator(targetClient->getFildes(), adding);
+                if (!modeArgs.empty())
+                    modeArgs += " ";
+                modeArgs += targetClient->getNickName();
+            } else {
+                numeric(cli, "472", std::string(1, mode)
+                    + " :is unknown mode char to me for " + channel->getName());
+                continue ;
+            }
+
+            if (lastSign != (adding ? '+' : '-')) {
+                changed += adding ? "+" : "-";
+                lastSign = adding ? '+' : '-';
+            }
+            changed += mode;
+        }
+
+        if (!changed.empty()) {
+            std::string line = ":" + cli.getPrefix() + " MODE " + channel->getName()
+                + " " + changed;
+            if (!modeArgs.empty())
+                line += " " + modeArgs;
+            line += "\r\n";
+            broadcast(*channel, line, NULL);
+        }
         return ;
     }
 
@@ -573,6 +873,298 @@ void Server::cmdWhois(Client& cli, const Message& msg) {
         + other.getAddr() + " * :" + other.getRealName());
     numeric(cli, "312", msg.params[0] + " " + name_ + " :ft_irc");
     numeric(cli, "318", msg.params[0] + " :End of /WHOIS list.");
+}
+
+void Server::cmdJoin(Client& cli, const Message& msg) {
+    if (msg.params.empty()) {
+        numeric(cli, "461", "JOIN :Not enough parameters");
+        return ;
+    }
+
+    if (msg.params[0] == "0") {
+        std::vector<std::string> joined;
+        for (std::map<std::string, Channel*>::const_iterator it = channels_.begin();
+            it != channels_.end(); ++it) {
+            if (it->second->hasMember(cli.getFildes()))
+                joined.push_back(it->first);
+        }
+        for (std::size_t i = 0; i < joined.size(); i++) {
+            Channel* channel = findChannel(joined[i]);
+            if (!channel)
+                continue ;
+            broadcast(*channel, ":" + cli.getPrefix() + " PART " + channel->getName()
+                + " :Leaving all channels\r\n", NULL);
+            removeFromChannel(joined[i], cli);
+        }
+        return ;
+    }
+
+    std::vector<std::string> names = splitComma(msg.params[0]);
+    std::vector<std::string> keys;
+    if (msg.params.size() > 1)
+        keys = splitComma(msg.params[1]);
+
+    for (std::size_t i = 0; i < names.size(); i++) {
+        const std::string& channelName = names[i];
+        if (!isValidChannelName(channelName)) {
+            numeric(cli, "403", channelName + " :No such channel");
+            continue ;
+        }
+
+        std::string key = toIrcLower(channelName);
+        Channel* channel = findChannel(channelName);
+        bool created = false;
+        if (!channel) {
+            channel = new Channel(channelName);
+            channels_[key] = channel;
+            created = true;
+        }
+
+        if (channel->hasMember(cli.getFildes()))
+            continue ;
+
+        std::string suppliedKey = i < keys.size() ? keys[i] : "";
+        if (!channel->getKey().empty() && channel->getKey() != suppliedKey) {
+            numeric(cli, "475", channel->getName() + " :Cannot join channel (+k)");
+            if (created) {
+                delete channel;
+                channels_.erase(key);
+            }
+            continue ;
+        }
+        if (channel->isInviteOnly() && !channel->isInvited(cli.getFildes())) {
+            numeric(cli, "473", channel->getName() + " :Cannot join channel (+i)");
+            if (created) {
+                delete channel;
+                channels_.erase(key);
+            }
+            continue ;
+        }
+        if (channel->isFull()) {
+            numeric(cli, "471", channel->getName() + " :Cannot join channel (+l)");
+            if (created) {
+                delete channel;
+                channels_.erase(key);
+            }
+            continue ;
+        }
+
+        channel->addMember(cli, created);
+        channel->removeInvitation(cli.getFildes());
+        broadcast(*channel, ":" + cli.getPrefix() + " JOIN :" + channel->getName() + "\r\n", NULL);
+        if (channel->getTopic().empty())
+            numeric(cli, "331", channel->getName() + " :No topic is set");
+        else
+            numeric(cli, "332", channel->getName() + " :" + channel->getTopic());
+        sendNames(*channel, cli);
+    }
+}
+
+void Server::cmdPart(Client& cli, const Message& msg) {
+    if (msg.params.empty()) {
+        numeric(cli, "461", "PART :Not enough parameters");
+        return ;
+    }
+
+    std::vector<std::string> names = splitComma(msg.params[0]);
+    std::string reason = msg.params.size() > 1 ? msg.params[1] : cli.getNickName();
+    for (std::size_t i = 0; i < names.size(); i++) {
+        Channel* channel = findChannel(names[i]);
+        if (!channel) {
+            numeric(cli, "403", names[i] + " :No such channel");
+            continue ;
+        }
+        if (!channel->hasMember(cli.getFildes())) {
+            numeric(cli, "442", channel->getName() + " :You're not on that channel");
+            continue ;
+        }
+        broadcast(*channel, ":" + cli.getPrefix() + " PART " + channel->getName()
+            + " :" + reason + "\r\n", NULL);
+        removeFromChannel(toIrcLower(channel->getName()), cli);
+    }
+}
+
+void Server::cmdPrivmsg(Client& cli, const Message& msg) {
+    if (msg.params.empty() || msg.params[0].empty()) {
+        numeric(cli, "411", ":No recipient given (PRIVMSG)");
+        return ;
+    }
+    if (msg.params.size() < 2 || msg.params[1].empty()) {
+        numeric(cli, "412", ":No text to send");
+        return ;
+    }
+
+    std::vector<std::string> targets = splitComma(msg.params[0]);
+    for (std::size_t i = 0; i < targets.size(); i++) {
+        const std::string& recipient = targets[i];
+        if (recipient.empty())
+            continue ;
+        if (recipient[0] == '#' || recipient[0] == '&') {
+            Channel* channel = findChannel(recipient);
+            if (!channel) {
+                numeric(cli, "401", recipient + " :No such nick/channel");
+                continue ;
+            }
+            if (!channel->hasMember(cli.getFildes())) {
+                numeric(cli, "404", channel->getName() + " :Cannot send to channel");
+                continue ;
+            }
+            broadcast(*channel, ":" + cli.getPrefix() + " PRIVMSG "
+                + channel->getName() + " :" + msg.params[1] + "\r\n", &cli);
+            continue ;
+        }
+
+        std::map<std::string, Client*>::iterator it = nicks_.find(toIrcLower(recipient));
+        if (it == nicks_.end()) {
+            numeric(cli, "401", recipient + " :No such nick/channel");
+            continue ;
+        }
+        queue(*it->second, ":" + cli.getPrefix() + " PRIVMSG "
+            + it->second->getNickName() + " :" + msg.params[1] + "\r\n");
+    }
+}
+
+void Server::cmdNotice(Client& cli, const Message& msg) {
+    if (msg.params.size() < 2 || msg.params[0].empty() || msg.params[1].empty())
+        return ;
+
+    std::vector<std::string> targets = splitComma(msg.params[0]);
+    for (std::size_t i = 0; i < targets.size(); i++) {
+        const std::string& recipient = targets[i];
+        if (recipient.empty())
+            continue ;
+        if (recipient[0] == '#' || recipient[0] == '&') {
+            Channel* channel = findChannel(recipient);
+            if (!channel || !channel->hasMember(cli.getFildes()))
+                continue ;
+            broadcast(*channel, ":" + cli.getPrefix() + " NOTICE "
+                + channel->getName() + " :" + msg.params[1] + "\r\n", &cli);
+            continue ;
+        }
+        std::map<std::string, Client*>::iterator it = nicks_.find(toIrcLower(recipient));
+        if (it != nicks_.end())
+            queue(*it->second, ":" + cli.getPrefix() + " NOTICE "
+                + it->second->getNickName() + " :" + msg.params[1] + "\r\n");
+    }
+}
+
+void Server::cmdKick(Client& cli, const Message& msg) {
+    if (msg.params.size() < 2) {
+        numeric(cli, "461", "KICK :Not enough parameters");
+        return ;
+    }
+    Channel* channel = findChannel(msg.params[0]);
+    if (!channel) {
+        numeric(cli, "403", msg.params[0] + " :No such channel");
+        return ;
+    }
+    if (!channel->hasMember(cli.getFildes())) {
+        numeric(cli, "442", channel->getName() + " :You're not on that channel");
+        return ;
+    }
+    if (!channel->isOperator(cli.getFildes())) {
+        numeric(cli, "482", channel->getName() + " :You're not channel operator");
+        return ;
+    }
+
+    std::map<std::string, Client*>::iterator targetIt = nicks_.find(toIrcLower(msg.params[1]));
+    if (targetIt == nicks_.end()) {
+        numeric(cli, "401", msg.params[1] + " :No such nick/channel");
+        return ;
+    }
+    Client* kicked = targetIt->second;
+    if (!channel->hasMember(kicked->getFildes())) {
+        numeric(cli, "441", msg.params[1] + " " + channel->getName()
+            + " :They aren't on that channel");
+        return ;
+    }
+
+    std::string reason = msg.params.size() > 2 ? msg.params[2] : cli.getNickName();
+    broadcast(*channel, ":" + cli.getPrefix() + " KICK " + channel->getName()
+        + " " + kicked->getNickName() + " :" + reason + "\r\n", NULL);
+    removeFromChannel(toIrcLower(channel->getName()), *kicked);
+}
+
+void Server::cmdInvite(Client& cli, const Message& msg) {
+    if (msg.params.size() < 2) {
+        numeric(cli, "461", "INVITE :Not enough parameters");
+        return ;
+    }
+    std::map<std::string, Client*>::iterator targetIt = nicks_.find(toIrcLower(msg.params[0]));
+    if (targetIt == nicks_.end()) {
+        numeric(cli, "401", msg.params[0] + " :No such nick/channel");
+        return ;
+    }
+    Channel* channel = findChannel(msg.params[1]);
+    if (!channel) {
+        numeric(cli, "403", msg.params[1] + " :No such channel");
+        return ;
+    }
+    if (!channel->hasMember(cli.getFildes())) {
+        numeric(cli, "442", channel->getName() + " :You're not on that channel");
+        return ;
+    }
+    if (channel->hasMember(targetIt->second->getFildes())) {
+        numeric(cli, "443", targetIt->second->getNickName() + " "
+            + channel->getName() + " :is already on channel");
+        return ;
+    }
+    if (channel->isInviteOnly() && !channel->isOperator(cli.getFildes())) {
+        numeric(cli, "482", channel->getName() + " :You're not channel operator");
+        return ;
+    }
+
+    channel->addInvitation(targetIt->second->getFildes());
+    numeric(cli, "341", targetIt->second->getNickName() + " " + channel->getName());
+    queue(*targetIt->second, ":" + cli.getPrefix() + " INVITE "
+        + targetIt->second->getNickName() + " :" + channel->getName() + "\r\n");
+}
+
+void Server::cmdTopic(Client& cli, const Message& msg) {
+    if (msg.params.empty()) {
+        numeric(cli, "461", "TOPIC :Not enough parameters");
+        return ;
+    }
+    Channel* channel = findChannel(msg.params[0]);
+    if (!channel) {
+        numeric(cli, "403", msg.params[0] + " :No such channel");
+        return ;
+    }
+    if (!channel->hasMember(cli.getFildes())) {
+        numeric(cli, "442", channel->getName() + " :You're not on that channel");
+        return ;
+    }
+    if (msg.params.size() == 1) {
+        if (channel->getTopic().empty())
+            numeric(cli, "331", channel->getName() + " :No topic is set");
+        else
+            numeric(cli, "332", channel->getName() + " :" + channel->getTopic());
+        return ;
+    }
+    if (channel->isTopicRestricted() && !channel->isOperator(cli.getFildes())) {
+        numeric(cli, "482", channel->getName() + " :You're not channel operator");
+        return ;
+    }
+
+    channel->setTopic(msg.params[1]);
+    broadcast(*channel, ":" + cli.getPrefix() + " TOPIC " + channel->getName()
+        + " :" + channel->getTopic() + "\r\n", NULL);
+}
+
+void Server::cmdNames(Client& cli, const Message& msg) {
+    if (msg.params.empty()) {
+        for (std::map<std::string, Channel*>::iterator it = channels_.begin();
+            it != channels_.end(); ++it) {
+            sendNames(*it->second, cli);
+        }
+        return ;
+    }
+    std::vector<std::string> names = splitComma(msg.params[0]);
+    for (std::size_t i = 0; i < names.size(); i++) {
+        Channel* channel = findChannel(names[i]);
+        if (channel)
+            sendNames(*channel, cli);
+    }
 }
 
 void Server::start(void) {
