@@ -4,6 +4,8 @@
 Channel::Channel(const std::string& name)
     : name_(name)
     , topic_("")
+    , topicSetter_("*")
+    , topicTime_(0)
     , key_("")
     , members_()
     , operators_()
@@ -19,6 +21,8 @@ Channel::~Channel(void) {
 
 const std::string& Channel::getName(void) const { return name_; }
 const std::string& Channel::getTopic(void) const { return topic_; }
+const std::string& Channel::getTopicSetter(void) const { return topicSetter_; }
+unsigned long Channel::getTopicTime(void) const { return topicTime_; }
 const std::string& Channel::getKey(void) const { return key_; }
 std::size_t Channel::getUserLimit(void) const { return userLimit_; }
 bool Channel::isInviteOnly(void) const { return inviteOnly_; }
@@ -81,7 +85,12 @@ void Channel::promoteFirstMember(void) {
         operators_.insert(members_.begin()->first);
 }
 
-void Channel::setTopic(const std::string& topic) { topic_ = topic; }
+void Channel::setTopic(const std::string& topic, const std::string& setter,
+        unsigned long setTime) {
+    topic_ = topic;
+    topicSetter_ = setter;
+    topicTime_ = setTime;
+}
 void Channel::setKey(const std::string& key) { key_ = key; }
 void Channel::setInviteOnly(bool enabled) { inviteOnly_ = enabled; }
 void Channel::setTopicRestricted(bool enabled) { topicRestricted_ = enabled; }

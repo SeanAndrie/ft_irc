@@ -26,6 +26,7 @@ private:
     int port_;
     std::string pass_;
     std::string name_;
+    std::string createdAt_;
 
     int fd_;
     struct sockaddr_in addr_;
@@ -67,6 +68,14 @@ private:
     void releaseNick( Client& cli );
     void maybeWelcome( Client& cli );
 
+    // Reply helpers
+    std::string userModes( const Client& cli ) const;
+    bool matchesMask( const std::string& mask, const std::string& value ) const;
+    bool sharesChannel( const Client& one, const Client& other ) const;
+    void sendWhoEntry( Client& cli, Client& other, const std::string& channel );
+    void sendWhoisChannels( Client& cli, Client& other );
+    void sendTopic( Client& cli, const Channel& channel );
+
     // Channel helpers
     Channel* findChannel( const std::string& name );
     bool isValidChannelName( const std::string& name ) const;
@@ -101,6 +110,7 @@ private:
     void cmdInvite( Client& cli, const Message& msg );
     void cmdTopic( Client& cli, const Message& msg );
     void cmdNames( Client& cli, const Message& msg );
+    void cmdList( Client& cli, const Message& msg );
 
 public:
     Server( void );

@@ -90,8 +90,19 @@ def register(port, nick, user=None):
     c = Client(port)
     c.send("PASS %s\r\nNICK %s\r\nUSER %s 0 * :%s Real\r\n"
            % (PASSWORD, nick, user, nick))
-    c.expect("001")
-    c.expect("004")
+    c.expect(" 001 ")
+    c.expect(" 004 ")
+    c.expect(" 005 ")
+    return c
+
+
+def register_with_user_mode(port, nick, mode):
+    c = Client(port)
+    c.send("PASS %s\r\nNICK %s\r\nUSER %s %s * :%s Real\r\n"
+           % (PASSWORD, nick, nick, mode, nick))
+    c.expect(" 001 ")
+    c.expect(" 004 ")
+    c.expect(" 005 ")
     return c
 
 
@@ -128,7 +139,33 @@ def running_server():
 
 def test_registration(port):
     c = register(port, "alice")
-    c.expect(":Welcome to the ft_irc Network, alice!")
+    c.expect(":ftirc.local 001 alice :Welcome to the Internet Relay Network alice!")
+    c.expect(":ftirc.local 002 alice :Your host is ftirc.local, running version 1.0")
+    c.expect(":ftirc.local 003 alice :This server was created ")
+    c.expect(":ftirc.local 004 alice ftirc.local 1.0 i iklot")
+    c.expect(":ftirc.local 005 alice CHANTYPES=#& PREFIX=(o)@ ")
+    c.close()
+
+
+def test_irssi_handshake(port):
+    # CAP LS + an early JOIN probe is how irssi starts a connection.
+    c = Client(port)
+    c.send("CAP LS 302\r\nJOIN :\r\n")
+    c.expect(" CAP * LS ")
+    c.expect(" 451 ")
+
+    c.send("CAP END\r\nPASS %s\r\nNICK irssi\r\nUSER irssi 8 * :Irssi User\r\n"
+           % PASSWORD)
+    c.expect(" 001 ")
+    c.expect(":Welcome to the Internet Relay Network irssi!")
+    c.expect(" 002 ")
+    c.expect(" 003 ")
+    c.expect(" 004 irssi ftirc.local 1.0 i iklot")
+    c.expect(" 005 irssi CHANTYPES=#& ")
+
+    # USER bit 8 and a later MODE query must agree on +i.
+    c.send("MODE irssi\r\n")
+    c.expect(" 221 irssi +i\r\n")
     c.close()
 
 
@@ -245,6 +282,10 @@ def test_pre_registration_command(port):
     c = Client(port)
     c.send("MOTD\r\n")
     c.expect(" 451 ")
+
+    c.send("NOPE\r\n")
+    c.expect(" 451 ")
+    assert b" 421 " not in c.buf
     c.close()
 
 
@@ -278,23 +319,28 @@ def test_eof_with_pending_command(port):
 def test_motd_lusers_version(port):
     c = register(port, "judy")
     c.send("MOTD\r\n")
-    c.expect(" 375 ")
-    c.expect(" 372 ")
-    c.expect(" 376 ")
+    c.expect(" 375 judy :- ftirc.local Message of the day - ")
+    c.expect(" 372 judy :- No message of the day.")
+    c.expect(" 376 judy :End of MOTD command\r\n")
 
     c.send("LUSERS\r\n")
-    c.expect(" 251 ")
-    c.expect(" 255 ")
+    c.expect(":There are 1 users and 0 invisible on 1 servers")
+    c.expect(":I have 1 clients and 1 servers")
 
     c.send("VERSION\r\n")
-    c.expect(" 351 ")
+    c.expect(" 351 judy 1.0.0 ftirc.local :C++98 IRC server")
 
     c.send("WHO\r\n")
-    c.expect(" 315 ")
+    c.expect(" 352 judy * judy 127.0.0.1 ftirc.local judy H :0 judy Real")
+    c.expect(" 315 judy * :End of /WHO list.")
+
+    c.send("WHOIS\r\n")
+    c.expect(" 431 judy :No nickname given")
 
     c.send("WHOIS judy\r\n")
-    c.expect(" 311 ")
-    c.expect(" 318 ")
+    c.expect(" 311 judy judy judy 127.0.0.1 * :judy Real")
+    c.expect(" 312 judy judy ftirc.local :IRC server")
+    c.expect(" 318 judy judy :End of /WHOIS list.")
     c.close()
 
 
@@ -307,8 +353,8 @@ def test_channel_join_messages_and_part(port):
     alice.expect(" 366 alice #room ")
 
     bob.send("JOIN #ROOM\r\n")
-    bob.expect(":bob!bob@127.0.0.1 JOIN :#room")
-    alice.expect(":bob!bob@127.0.0.1 JOIN :#room")
+    bob.expect(":bob!bob@127.0.0.1 JOIN #room")
+    alice.expect(":bob!bob@127.0.0.1 JOIN #room")
 
     alice.send("PRIVMSG #room :hello channel\r\n")
     bob.expect(":alice!alice@127.0.0.1 PRIVMSG #room :hello channel")
@@ -344,13 +390,13 @@ def test_channel_modes_invite_topic_and_kick(port):
     bob.expect(" 473 ")
     alice.send("INVITE bob #secure\r\n")
     alice.expect(" 341 alice bob #secure")
-    bob.expect(":alice!alice@127.0.0.1 INVITE bob :#secure")
+    bob.expect(":alice!alice@127.0.0.1 INVITE bob #secure")
 
     bob.send("JOIN #secure wrong\r\n")
     bob.expect(" 475 ")
     bob.send("JOIN #secure secret\r\n")
-    bob.expect(":bob!bob@127.0.0.1 JOIN :#secure")
-    alice.expect(":bob!bob@127.0.0.1 JOIN :#secure")
+    bob.expect(":bob!bob@127.0.0.1 JOIN #secure")
+    alice.expect(":bob!bob@127.0.0.1 JOIN #secure")
 
     previous_length = len(bob.buf)
     bob.send("INVITE carol #secure\r\n")
@@ -381,7 +427,7 @@ def test_channel_modes_invite_topic_and_kick(port):
 
     alice.send("INVITE carol #secure\r\n")
     alice.expect(" 341 alice carol #secure")
-    carol.expect(" INVITE carol :#secure")
+    carol.expect(" INVITE carol #secure")
     carol.send("JOIN #secure secret\r\n")
     carol.expect(" 471 ")
     carol.send("MODE #secure\r\n")
@@ -390,7 +436,7 @@ def test_channel_modes_invite_topic_and_kick(port):
     alice.send("MODE #secure -itkl\r\n")
     alice.expect(" MODE #secure -itkl")
     carol.send("JOIN #secure\r\n")
-    carol.expect(":carol!carol@127.0.0.1 JOIN :#secure")
+    carol.expect(":carol!carol@127.0.0.1 JOIN #secure")
 
     bob.send("KICK #secure alice :removed\r\n")
     bob.expect(":bob!bob@127.0.0.1 KICK #secure alice :removed")
@@ -411,6 +457,8 @@ def test_channel_topic_mode_query_and_join_zero(port):
 
     alice.send("MODE #one\r\n")
     alice.expect(" 324 alice #one +")
+    alice.send("MODE #one b\r\n")
+    alice.expect(" 368 alice #one :End of channel ban list")
     alice.send("TOPIC #one :first topic\r\n")
     alice.expect(" TOPIC #one :first topic")
     bob.send("TOPIC #one\r\n")
@@ -437,8 +485,8 @@ def test_channel_nick_quit_and_operator_cleanup(port):
     alice.expect(" MODE #events +t")
 
     alice.send("NICK alice2\r\n")
-    alice.expect(":alice!alice@127.0.0.1 NICK :alice2")
-    bob.expect(":alice!alice@127.0.0.1 NICK :alice2")
+    alice.expect(":alice!alice@127.0.0.1 NICK alice2")
+    bob.expect(":alice!alice@127.0.0.1 NICK alice2")
     alice.send("QUIT :goodbye\r\n")
     alice.expect_eof()
     bob.expect(":alice2!alice@127.0.0.1 QUIT :goodbye")
@@ -449,8 +497,179 @@ def test_channel_nick_quit_and_operator_cleanup(port):
     bob.close()
 
 
+def test_user_modes(port):
+    c = register(port, "modeuser")
+    c.send("MODE modeuser\r\n")
+    c.expect(" 221 modeuser +\r\n")
+
+    c.send("MODE modeuser +i\r\n")
+    c.expect(" 221 modeuser +i\r\n")
+
+    c.send("LUSERS\r\n")
+    c.expect(":There are 0 users and 1 invisible on 1 servers")
+    c.expect(":I have 1 clients and 1 servers")
+
+    previous_length = len(c.buf)
+    c.send("MODE modeuser\r\n")
+    c.expect_after(" 221 modeuser +i\r\n", previous_length)
+
+    c.send("MODE other +i\r\n")
+    c.expect(" 502 modeuser other :Cannot change mode for other users")
+
+    c.send("MODE modeuser +z\r\n")
+    c.expect(" 501 modeuser :Unknown MODE flag")
+
+    previous_length = len(c.buf)
+    c.send("MODE modeuser -i\r\n")
+    c.expect_after(" 221 modeuser +\r\n", previous_length)
+    c.close()
+
+
+def test_user_bitmask_invisible(port):
+    hidden = register_with_user_mode(port, "bitmask", "12")
+    hidden.send("MODE bitmask\r\n")
+    hidden.expect(" 221 bitmask +i\r\n")
+
+    visible = register_with_user_mode(port, "noinvis", "4")
+    visible.send("MODE noinvis\r\n")
+    visible.expect(" 221 noinvis +\r\n")
+
+    visible.close()
+    hidden.close()
+
+
+def test_invisible_who_and_whois(port):
+    hidden = register(port, "hidden")
+    seeker = register(port, "seeker")
+
+    hidden.send("MODE hidden +i\r\n")
+    hidden.expect(" 221 hidden +i\r\n")
+
+    seeker.send("WHO *\r\n")
+    seeker.expect(" 315 seeker * :End of /WHO list.")
+    assert b" 352 seeker * hidden " not in seeker.buf
+
+    hidden.send("WHO *\r\n")
+    hidden.expect(" 352 hidden * hidden ")
+    hidden.expect(" 315 hidden * :End of /WHO list.")
+
+    seeker.send("WHOIS\r\n")
+    seeker.expect(" 431 seeker :No nickname given")
+
+    seeker.send("WHOIS * hidden\r\n")
+    seeker.expect(" 311 seeker hidden hidden 127.0.0.1 * :hidden Real")
+    seeker.expect(" 312 seeker hidden ftirc.local :IRC server")
+    seeker.expect(" 318 seeker hidden :End of /WHOIS list.")
+
+    hidden.send("JOIN #secret\r\n")
+    hidden.expect(" 366 hidden #secret ")
+
+    seeker.send("WHO #secret\r\n")
+    seeker.expect(" 315 seeker #secret :End of /WHO list.")
+    assert b" 352 seeker #secret hidden " not in seeker.buf
+
+    seeker.send("JOIN #secret\r\n")
+    seeker.expect(" 366 seeker #secret ")
+
+    seeker.send("WHO #secret\r\n")
+    seeker.expect(" 352 seeker #secret hidden 127.0.0.1 ftirc.local hidden H@ :0 hidden Real")
+    seeker.expect(" 315 seeker #secret :End of /WHO list.")
+
+    seeker.send("WHOIS hidden\r\n")
+    seeker.expect(" 319 seeker hidden :@#secret")
+    seeker.close()
+    hidden.close()
+
+
+def test_topic_info_list_and_channel_errors(port):
+    alice = register(port, "topicop")
+    bob = register(port, "topicbob")
+
+    alice.send("JOIN #topic\r\n")
+    alice.expect(" 366 topicop #topic ")
+    alice.send("TOPIC #topic :hello topic\r\n")
+    alice.expect(" TOPIC #topic :hello topic")
+
+    bob.send("TOPIC #topic\r\n")
+    bob.expect(" 332 topicbob #topic :hello topic")
+    bob.expect(" 333 topicbob #topic topicop!topicop@127.0.0.1 ")
+
+    bob.send("LIST\r\n")
+    bob.expect(" 321 ")
+    bob.expect(" 322 topicbob #topic 1 :hello topic")
+    bob.expect(" 323 ")
+
+    bob.send("JOIN bad channel\r\n")
+    bob.expect(" 476 ")
+    bob.send("PRIVMSG #missing :hello\r\n")
+    bob.expect(" 403 ")
+
+    bob.send("NAMES #missing\r\n")
+    bob.expect(" 366 topicbob * :End of /NAMES list.")
+
+    bob.close()
+    alice.close()
+
+
+def test_last_op_promotion(port):
+    alice = register(port, "opone")
+    bob = register(port, "optwo")
+
+    alice.send("JOIN #ops\r\n")
+    alice.expect(" 366 opone #ops ")
+    bob.send("JOIN #ops\r\n")
+    bob.expect(" 366 optwo #ops ")
+
+    alice.send("MODE #ops -o opone\r\n")
+    alice.expect(" MODE #ops -o+o opone optwo")
+    bob.expect(" MODE #ops -o+o opone optwo")
+
+    bob.send("TOPIC #ops :still managed\r\n")
+    bob.expect(":optwo!optwo@127.0.0.1 TOPIC #ops :still managed")
+
+    bob.close()
+    alice.close()
+
+
+def test_last_op_self_deop_keeps_operator(port):
+    c = register(port, "soloop")
+    c.send("JOIN #solo\r\n")
+    c.expect(" 366 soloop #solo ")
+
+    # A sole operator stays opered so the channel cannot become unmanaged.
+    c.send("MODE #solo -o soloop\r\n")
+    time.sleep(0.1)
+    c.send("MODE #solo +t\r\n")
+    c.expect(":soloop!soloop@127.0.0.1 MODE #solo +t\r\n")
+
+    c.close()
+
+
+def test_case_only_nick_change(port):
+    c = register(port, "CaseNick")
+    c.send("NICK casenick\r\n")
+    c.expect(":CaseNick!CaseNick@127.0.0.1 NICK casenick\r\n")
+    c.close()
+
+
+def test_output_line_cap(port):
+    c = register(port, "longnick")
+    c.send("JOIN #cap\r\n")
+    c.expect(" 366 longnick #cap ")
+
+    c.buf = b""
+    c.send("TOPIC #cap :" + "x" * 490 + "\r\n")
+    deadline = time.time() + 2.0
+    while b"\r\n" not in c.buf:
+        c._fill(deadline)
+    first_line = c.buf.split(b"\r\n", 1)[0] + b"\r\n"
+    assert len(first_line) <= 512, "line too long: %d" % len(first_line)
+    c.close()
+
+
 TESTS = [
     test_registration,
+    test_irssi_handshake,
     test_wrong_password,
     test_nick_errors,
     test_duplicate_nick,
@@ -467,6 +686,14 @@ TESTS = [
     test_quit,
     test_eof_with_pending_command,
     test_motd_lusers_version,
+    test_user_modes,
+    test_user_bitmask_invisible,
+    test_invisible_who_and_whois,
+    test_topic_info_list_and_channel_errors,
+    test_last_op_promotion,
+    test_last_op_self_deop_keeps_operator,
+    test_case_only_nick_change,
+    test_output_line_cap,
     test_channel_join_messages_and_part,
     test_channel_modes_invite_topic_and_kick,
     test_channel_nick_quit_and_operator_cleanup,

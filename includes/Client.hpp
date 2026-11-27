@@ -27,6 +27,7 @@ private:
     bool isOperator_;
     bool closing_;
     bool welcomed_;
+    bool invisible_;
 
     Client( const Client& other );
     Client& operator=( const Client& other );
@@ -42,6 +43,7 @@ public:
     bool isRegistered( void ) const;
     bool isClosing( void ) const;
     bool isWelcomed( void ) const;
+    bool isInvisible( void ) const;
 
     bool hasNick( void ) const;
     bool hasUser( void ) const;
@@ -59,6 +61,7 @@ public:
     void setOperator( bool state );
     void setClosing( bool state );
     void setWelcomed( bool state );
+    void setInvisible( bool state );
 
     void setRealName( const std::string& realName );
     void setUserName( const std::string& userName );

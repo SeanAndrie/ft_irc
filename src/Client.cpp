@@ -11,7 +11,8 @@ Client::Client(void)
     , regFlags_(NONE)
     , isOperator_(false)
     , closing_(false)
-    , welcomed_(false) {
+    , welcomed_(false)
+    , invisible_(false) {
 }
 
 Client::Client(int fd, const std::string& addr)
@@ -25,7 +26,8 @@ Client::Client(int fd, const std::string& addr)
     , regFlags_(NONE)
     , isOperator_(false)
     , closing_(false)
-    , welcomed_(false) {
+    , welcomed_(false)
+    , invisible_(false) {
 }
 
 Client::~Client(void) {}
@@ -40,6 +42,7 @@ bool Client::isRegistered(void) const {
 
 bool Client::isClosing(void) const { return closing_; }
 bool Client::isWelcomed(void) const { return welcomed_; }
+bool Client::isInvisible(void) const { return invisible_; }
 
 bool Client::hasNick(void) const { return (regFlags_ & NICK) != 0; }
 bool Client::hasUser(void) const { return (regFlags_ & USER) != 0; }
@@ -61,6 +64,7 @@ void Client::setFildes(int fd) { fd_ = fd; }
 void Client::setOperator(bool state) { isOperator_ = state; }
 void Client::setClosing(bool state) { closing_ = state; }
 void Client::setWelcomed(bool state) { welcomed_ = state; }
+void Client::setInvisible(bool state) { invisible_ = state; }
 
 void Client::setUserFlag(void) { regFlags_ |= USER; }
 void Client::setNickFlag(void) { regFlags_ |= NICK; }

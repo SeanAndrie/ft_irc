@@ -12,6 +12,8 @@ class Channel {
 private:
     std::string name_;
     std::string topic_;
+    std::string topicSetter_;
+    unsigned long topicTime_;
     std::string key_;
     std::map<int, Client*> members_;
     std::set<int> operators_;
@@ -30,6 +32,8 @@ public:
 
     const std::string& getName( void ) const;
     const std::string& getTopic( void ) const;
+    const std::string& getTopicSetter( void ) const;
+    unsigned long getTopicTime( void ) const;
     const std::string& getKey( void ) const;
     std::size_t getUserLimit( void ) const;
     bool isInviteOnly( void ) const;
@@ -48,7 +52,8 @@ public:
     void setOperator( int fd, bool enabled );
     void promoteFirstMember( void );
 
-    void setTopic( const std::string& topic );
+    void setTopic( const std::string& topic, const std::string& setter,
+        unsigned long setTime );
     void setKey( const std::string& key );
     void setInviteOnly( bool enabled );
     void setTopicRestricted( bool enabled );

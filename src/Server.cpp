@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cctype>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sstream>
@@ -53,6 +54,26 @@ std::vector<std::string> splitComma(const std::string& value) {
     return parts;
 }
 
+std::string formatCreatedAt(void) {
+    std::time_t now = std::time(NULL);
+    std::tm* utc = std::gmtime(&now);
+    char buffer[64];
+    if (utc == NULL || std::strftime(buffer, sizeof(buffer), "%a %b %d %Y %H:%M:%S UTC", utc) == 0)
+        return "Thu Jan 01 1970 00:00:00 UTC";
+    return std::string(buffer);
+}
+
+std::string capLine(const std::string& line) {
+    std::string body(line);
+    if (!body.empty() && body[body.size() - 1] == '\n')
+        body.erase(body.size() - 1);
+    if (!body.empty() && body[body.size() - 1] == '\r')
+        body.erase(body.size() - 1);
+    if (body.size() > MAX_LINE)
+        body.erase(MAX_LINE);
+    return body + "\r\n";
+}
+
 bool parsePositiveSize(const std::string& value, std::size_t& result) {
     if (value.empty())
         return false;
@@ -72,12 +93,30 @@ bool parsePositiveSize(const std::string& value, std::size_t& result) {
     return true;
 }
 
+bool hasInvisibleUserMode(const std::string& value) {
+    if (value.find("+i") != std::string::npos)
+        return true;
+
+    unsigned int mask = 0;
+    for (std::size_t i = 0; i < value.size(); i++) {
+        unsigned char c = static_cast<unsigned char>(value[i]);
+        if (!std::isdigit(c))
+            return false;
+        unsigned int digit = static_cast<unsigned int>(c - '0');
+        if (mask > (std::numeric_limits<unsigned int>::max() - digit) / 10)
+            return false;
+        mask = mask * 10 + digit;
+    }
+    return (mask & 8) != 0;
+}
+
 } // namespace
 
 Server::Server(void)
     : port_(0)
     , pass_("")
-    , name_("ft_irc")
+    , name_("ftirc.local")
+    , createdAt_(formatCreatedAt())
     , fd_(-1)
     , addr_()
     , status_(UNBOUND) {
@@ -86,7 +125,8 @@ Server::Server(void)
 Server::Server(int port, const std::string& pass)
     : port_(port)
     , pass_(pass)
-    , name_("ft_irc")
+    , name_("ftirc.local")
+    , createdAt_(formatCreatedAt())
     , fd_(-1)
     , addr_()
     , status_(UNBOUND) {
@@ -180,6 +220,7 @@ void Server::registerHandlers(void) {
     handlers_["INVITE"] = &Server::cmdInvite;
     handlers_["TOPIC"] = &Server::cmdTopic;
     handlers_["NAMES"] = &Server::cmdNames;
+    handlers_["LIST"] = &Server::cmdList;
 }
 
 Client* Server::findClient(int fd) {
@@ -206,7 +247,7 @@ bool Server::isValidChannelName(const std::string& name) const {
 void Server::broadcast(Channel& channel, const std::string& line, const Client* except) {
     const std::map<int, Client*>& members = channel.getMembers();
     for (std::map<int, Client*>::const_iterator it = members.begin(); it != members.end(); ++it) {
-        if (it->second != except)
+        if (it->second != except && !it->second->isClosing())
             queue(*it->second, line);
     }
 }
@@ -229,7 +270,6 @@ void Server::sendNames(Channel& channel, Client& cli) {
         line += nick;
     }
     queue(cli, line + "\r\n");
-    numeric(cli, "366", channel.getName() + " :End of /NAMES list.");
 }
 
 void Server::removeFromChannel(const std::string& key, Client& cli) {
@@ -288,7 +328,19 @@ void Server::queue(Client& cli, const std::string& data) {
     if (data.empty())
         return ;
 
-    cli.appendOutBuffer(data);
+    std::string capped;
+    std::size_t start = 0;
+    while (start < data.size()) {
+        std::size_t newline = data.find('\n', start);
+        if (newline == std::string::npos) {
+            capped += capLine(data.substr(start));
+            break ;
+        }
+        capped += capLine(data.substr(start, newline - start + 1));
+        start = newline + 1;
+    }
+
+    cli.appendOutBuffer(capped);
 
     if (cli.getOutBuffer().size() > MAX_OUT_BUFFER) {
         cli.clearOutBuffer();
@@ -318,11 +370,13 @@ void Server::maybeWelcome(Client& cli) {
 
     std::string user = cli.getUserName().empty() ? "~" : cli.getUserName();
 
-    numeric(cli, "001", ":Welcome to the ft_irc Network, " + cli.getNickName()
-        + "!" + user + "@" + cli.getAddr());
+    numeric(cli, "001", ":Welcome to the Internet Relay Network "
+        + cli.getNickName() + "!" + user + "@" + cli.getAddr());
     numeric(cli, "002", ":Your host is " + name_ + ", running version 1.0");
-    numeric(cli, "003", ":This server was created for ft_irc");
-    numeric(cli, "004", name_ + " 1.0 i itklo");
+    numeric(cli, "003", ":This server was created " + createdAt_);
+    numeric(cli, "004", name_ + " 1.0 i iklot");
+    numeric(cli, "005", "CHANTYPES=#& PREFIX=(o)@ CHANMODES=,k,l,imt "
+        "CASEMAPPING=rfc1459 NETWORK=ftirc :are supported by this server");
 }
 
 std::string Server::target(const Client& cli) const {
@@ -331,6 +385,87 @@ std::string Server::target(const Client& cli) const {
 
 void Server::numeric(Client& cli, const std::string& code, const std::string& text) {
     queue(cli, ":" + name_ + " " + code + " " + target(cli) + " " + text + "\r\n");
+}
+
+std::string Server::userModes(const Client& cli) const {
+    return cli.isInvisible() ? "+i" : "+";
+}
+
+bool Server::matchesMask(const std::string& mask, const std::string& value) const {
+    std::string pattern = toIrcLower(mask);
+    std::string text = toIrcLower(value);
+    std::size_t p = 0;
+    std::size_t v = 0;
+    std::size_t star = std::string::npos;
+    std::size_t retry = 0;
+
+    while (v < text.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[v])) {
+            p++;
+            v++;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            retry = v;
+        } else if (star != std::string::npos) {
+            p = star + 1;
+            v = ++retry;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*')
+        p++;
+    return p == pattern.size();
+}
+
+bool Server::sharesChannel(const Client& one, const Client& other) const {
+    for (std::map<std::string, Channel*>::const_iterator it = channels_.begin();
+        it != channels_.end(); ++it) {
+        if (it->second->hasMember(one.getFildes())
+            && it->second->hasMember(other.getFildes()))
+            return true;
+    }
+    return false;
+}
+
+void Server::sendWhoEntry(Client& cli, Client& other, const std::string& channel) {
+    std::string user = other.getUserName().empty() ? "~" : other.getUserName();
+    std::string flags = "H";
+    Channel* ch = findChannel(channel);
+    if (ch && ch->hasMember(other.getFildes()) && ch->isOperator(other.getFildes()))
+        flags += "@";
+    numeric(cli, "352", channel + " " + user + " " + other.getAddr() + " "
+        + name_ + " " + other.getNickName() + " " + flags + " :0 "
+        + other.getRealName());
+}
+
+void Server::sendWhoisChannels(Client& cli, Client& other) {
+    std::string list;
+    for (std::map<std::string, Channel*>::const_iterator it = channels_.begin();
+        it != channels_.end(); ++it) {
+        Channel* channel = it->second;
+        if (!channel->hasMember(other.getFildes()))
+            continue ;
+        if (!list.empty())
+            list += " ";
+        if (channel->isOperator(other.getFildes()))
+            list += "@";
+        list += channel->getName();
+    }
+    if (!list.empty())
+        numeric(cli, "319", other.getNickName() + " :" + list);
+}
+
+void Server::sendTopic(Client& cli, const Channel& channel) {
+    if (channel.getTopic().empty()) {
+        numeric(cli, "331", channel.getName() + " :No topic is set");
+        return ;
+    }
+    numeric(cli, "332", channel.getName() + " :" + channel.getTopic());
+    std::ostringstream when;
+    when << channel.getTopicTime();
+    numeric(cli, "333", channel.getName() + " " + channel.getTopicSetter()
+        + " " + when.str());
 }
 
 void Server::handleClientConn(void) {
@@ -510,14 +645,14 @@ void Server::handleCommand(Client& cli, const Message& msg) {
     if (cli.isClosing())
         return ;
 
-    std::map<std::string, Handler>::iterator it = handlers_.find(msg.command);
-    if (it == handlers_.end()) {
-        numeric(cli, "421", msg.command + " :Unknown command");
+    if (!cli.isRegistered() && !isPreRegistrationCommand(msg.command)) {
+        numeric(cli, "451", ":You have not registered");
         return ;
     }
 
-    if (!cli.isRegistered() && !isPreRegistrationCommand(msg.command)) {
-        numeric(cli, "451", ":You have not registered");
+    std::map<std::string, Handler>::iterator it = handlers_.find(msg.command);
+    if (it == handlers_.end()) {
+        numeric(cli, "421", msg.command + " :Unknown command");
         return ;
     }
 
@@ -541,7 +676,7 @@ void Server::claimNick(Client& cli, const std::string& nick) {
 
 void Server::cmdPass(Client& cli, const Message& msg) {
     if (cli.hasPass() || cli.isRegistered()) {
-        numeric(cli, "462", ":You may not reregister");
+        numeric(cli, "462", ":Unauthorized command (already registered)");
         return ;
     }
 
@@ -588,8 +723,8 @@ void Server::cmdNick(Client& cli, const Message& msg) {
     claimNick(cli, nick);
     cli.setNickFlag();
 
-    if (wasWelcomed && !oldNick.empty() && toIrcLower(oldNick) != key) {
-        std::string line = ":" + oldPrefix + " NICK :" + nick + "\r\n";
+    if (wasWelcomed && !oldNick.empty() && oldNick != nick) {
+        std::string line = ":" + oldPrefix + " NICK " + nick + "\r\n";
         std::set<int> notified;
         for (std::map<std::string, Channel*>::iterator channelIt = channels_.begin();
             channelIt != channels_.end(); ++channelIt) {
@@ -612,7 +747,7 @@ void Server::cmdNick(Client& cli, const Message& msg) {
 
 void Server::cmdUser(Client& cli, const Message& msg) {
     if (cli.hasUser() || cli.isRegistered()) {
-        numeric(cli, "462", ":You may not reregister");
+        numeric(cli, "462", ":Unauthorized command (already registered)");
         return ;
     }
 
@@ -624,6 +759,11 @@ void Server::cmdUser(Client& cli, const Message& msg) {
 
     cli.setUserName(msg.params[0]);
     cli.setRealName(msg.params[3]);
+
+    // RFC 2812 section 3.1.3: the numeric mode field is a bitmask and bit 8
+    // requests invisible mode. Accept "+i" as a lenient alternative.
+    cli.setInvisible(hasInvisibleUserMode(msg.params[1]));
+
     cli.setUserFlag();
     maybeWelcome(cli);
 }
@@ -670,7 +810,7 @@ void Server::cmdMode(Client& cli, const Message& msg) {
     }
 
     const std::string& t = msg.params[0];
-    if (!t.empty() && (t[0] == '#' || t[0] == '&' || t[0] == '+' || t[0] == '!')) {
+    if (!t.empty() && (t[0] == '#' || t[0] == '&')) {
         Channel* channel = findChannel(t);
         if (!channel) {
             numeric(cli, "403", t + " :No such channel");
@@ -699,6 +839,12 @@ void Server::cmdMode(Client& cli, const Message& msg) {
             numeric(cli, "324", channel->getName() + " " + modes + args);
             return ;
         }
+        // irssi queries the ban list after joining. We do not implement bans,
+        // so report an empty list instead of an unknown-mode error.
+        if (msg.params.size() == 2 && msg.params[1] == "b") {
+            numeric(cli, "368", channel->getName() + " :End of channel ban list");
+            return ;
+        }
         if (!channel->hasMember(cli.getFildes())) {
             numeric(cli, "442", channel->getName() + " :You're not on that channel");
             return ;
@@ -714,6 +860,7 @@ void Server::cmdMode(Client& cli, const Message& msg) {
         std::size_t argIndex = 2;
         std::string changed;
         std::string modeArgs;
+        bool promotedByLastOp = false;
         char lastSign = '\0';
         for (std::size_t i = 0; i < modeString.size(); i++) {
             char mode = modeString[i];
@@ -742,7 +889,8 @@ void Server::cmdMode(Client& cli, const Message& msg) {
                         continue ;
                     }
                     std::string key = msg.params[argIndex++];
-                    if (key.empty() || key.find_first_of(" \r\n") != std::string::npos) {
+                    if (key.empty() || key.size() > 23
+                        || key.find_first_of(" \r\n") != std::string::npos) {
                         numeric(cli, "696", channel->getName() + " k " + key + " :Invalid mode parameter");
                         continue ;
                     }
@@ -801,10 +949,46 @@ void Server::cmdMode(Client& cli, const Message& msg) {
                 }
                 if (channel->isOperator(targetClient->getFildes()) == adding)
                     continue ;
+                // A sole operator must not deop themselves: that would leave
+                // a populated channel with no one able to manage it.
+                if (!adding) {
+                    bool hasOtherMember = false;
+                    const std::map<int, Client*>& members = channel->getMembers();
+                    for (std::map<int, Client*>::const_iterator memberIt = members.begin();
+                        memberIt != members.end(); ++memberIt) {
+                        if (memberIt->first != targetClient->getFildes()) {
+                            hasOtherMember = true;
+                            break ;
+                        }
+                    }
+                    if (!hasOtherMember)
+                        continue ;
+                }
                 channel->setOperator(targetClient->getFildes(), adding);
                 if (!modeArgs.empty())
                     modeArgs += " ";
                 modeArgs += targetClient->getNickName();
+
+                // Never leave a populated channel without an operator when
+                // the last one is removed with MODE -o.
+                if (!adding && !channel->hasOperators() && !channel->isEmpty()) {
+                    const std::map<int, Client*>& members = channel->getMembers();
+                    int promotedFd = -1;
+                    Client* promoted = NULL;
+                    for (std::map<int, Client*>::const_iterator memberIt = members.begin();
+                        memberIt != members.end(); ++memberIt) {
+                        if (memberIt->first == targetClient->getFildes())
+                            continue ;
+                        promotedFd = memberIt->first;
+                        promoted = memberIt->second;
+                        break ;
+                    }
+                    if (promoted && promotedFd != -1) {
+                        channel->setOperator(promotedFd, true);
+                        promotedByLastOp = true;
+                        modeArgs += " " + promoted->getNickName();
+                    }
+                }
             } else {
                 numeric(cli, "472", std::string(1, mode)
                     + " :is unknown mode char to me for " + channel->getName());
@@ -817,6 +1001,8 @@ void Server::cmdMode(Client& cli, const Message& msg) {
             }
             changed += mode;
         }
+        if (promotedByLastOp)
+            changed += "+o";
 
         if (!changed.empty()) {
             std::string line = ":" + cli.getPrefix() + " MODE " + channel->getName()
@@ -829,50 +1015,120 @@ void Server::cmdMode(Client& cli, const Message& msg) {
         return ;
     }
 
-    // User mode query/set is a no-op for now.
-    numeric(cli, "221", "+");
+    if (toIrcLower(t) != toIrcLower(cli.getNickName())) {
+        numeric(cli, "502", t + " :Cannot change mode for other users");
+        return ;
+    }
+
+    if (msg.params.size() == 1) {
+        numeric(cli, "221", userModes(cli));
+        return ;
+    }
+
+    bool adding = true;
+    bool haveSign = false;
+    const std::string& modeString = msg.params[1];
+    for (std::size_t i = 0; i < modeString.size(); i++) {
+        char mode = modeString[i];
+        if (mode == '+' || mode == '-') {
+            adding = mode == '+';
+            haveSign = true;
+            continue ;
+        }
+        if (mode != 'i') {
+            numeric(cli, "501", ":Unknown MODE flag");
+            continue ;
+        }
+        if (!haveSign)
+            adding = true;
+        if (cli.isInvisible() != adding)
+            cli.setInvisible(adding);
+    }
+
+    numeric(cli, "221", userModes(cli));
 }
 
 void Server::cmdMotd(Client& cli, const Message&) {
-    numeric(cli, "375", ":- " + name_ + " Message of the Day -");
+    numeric(cli, "375", ":- " + name_ + " Message of the day - ");
     numeric(cli, "372", ":- No message of the day.");
-    numeric(cli, "376", ":End of /MOTD command.");
+    numeric(cli, "376", ":End of MOTD command");
 }
 
 void Server::cmdLusers(Client& cli, const Message&) {
-    std::ostringstream count;
-    count << clients_.size();
+    std::size_t invisible = 0;
+    for (std::map<int, Client*>::const_iterator it = clients_.begin();
+        it != clients_.end(); ++it) {
+        if (it->second->isInvisible())
+            invisible++;
+    }
 
-    numeric(cli, "251", ":There are " + count.str() + " users and 0 invisible on 1 servers");
-    numeric(cli, "255", ":I have " + count.str() + " clients and 1 servers");
+    std::ostringstream visibleCount;
+    visibleCount << clients_.size() - invisible;
+    std::ostringstream invisibleCount;
+    invisibleCount << invisible;
+    std::ostringstream totalCount;
+    totalCount << clients_.size();
+
+    numeric(cli, "251", ":There are " + visibleCount.str() + " users and "
+        + invisibleCount.str() + " invisible on 1 servers");
+    numeric(cli, "255", ":I have " + totalCount.str() + " clients and 1 servers");
 }
 
 void Server::cmdVersion(Client& cli, const Message&) {
-    numeric(cli, "351", "ft_irc-1.0. " + name_ + " :C++98 IRC server");
+    numeric(cli, "351", "1.0.0 " + name_ + " :C++98 IRC server");
 }
 
 void Server::cmdWho(Client& cli, const Message& msg) {
     std::string mask = msg.params.empty() ? "*" : msg.params[0];
+    bool isChannel = !mask.empty() && (mask[0] == '#' || mask[0] == '&');
+
+    if (isChannel) {
+        Channel* channel = findChannel(mask);
+        if (channel) {
+            const std::map<int, Client*>& members = channel->getMembers();
+            for (std::map<int, Client*>::const_iterator it = members.begin();
+                it != members.end(); ++it) {
+                Client* other = it->second;
+                if (other->isInvisible() && other != &cli
+                    && !channel->hasMember(cli.getFildes()))
+                    continue ;
+                sendWhoEntry(cli, *other, channel->getName());
+            }
+        }
+    } else {
+        for (std::map<int, Client*>::const_iterator it = clients_.begin();
+            it != clients_.end(); ++it) {
+            Client* other = it->second;
+            if (other->isInvisible() && other != &cli && !sharesChannel(cli, *other))
+                continue ;
+            if (matchesMask(mask, other->getNickName()))
+                sendWhoEntry(cli, *other, "*");
+        }
+    }
+
     numeric(cli, "315", mask + " :End of /WHO list.");
 }
 
 void Server::cmdWhois(Client& cli, const Message& msg) {
     if (msg.params.empty()) {
-        numeric(cli, "461", "WHOIS :Not enough parameters");
+        numeric(cli, "431", ":No nickname given");
         return ;
     }
 
-    std::map<std::string, Client*>::iterator it = nicks_.find(toIrcLower(msg.params[0]));
+    const std::string& nick = msg.params[msg.params.size() - 1];
+    std::map<std::string, Client*>::iterator it = nicks_.find(toIrcLower(nick));
     if (it == nicks_.end()) {
-        numeric(cli, "401", msg.params[0] + " :No such nick/channel");
+        numeric(cli, "401", nick + " :No such nick/channel");
         return ;
     }
 
     Client& other = *it->second;
-    numeric(cli, "311", msg.params[0] + " " + other.getUserName() + " "
+    std::string user = other.getUserName().empty() ? "~" : other.getUserName();
+    numeric(cli, "311", other.getNickName() + " " + user + " "
         + other.getAddr() + " * :" + other.getRealName());
-    numeric(cli, "312", msg.params[0] + " " + name_ + " :ft_irc");
-    numeric(cli, "318", msg.params[0] + " :End of /WHOIS list.");
+    numeric(cli, "312", other.getNickName() + " " + name_ + " :IRC server");
+    sendWhoisChannels(cli, other);
+    numeric(cli, "318", other.getNickName() + " :End of /WHOIS list.");
 }
 
 void Server::cmdJoin(Client& cli, const Message& msg) {
@@ -907,7 +1163,7 @@ void Server::cmdJoin(Client& cli, const Message& msg) {
     for (std::size_t i = 0; i < names.size(); i++) {
         const std::string& channelName = names[i];
         if (!isValidChannelName(channelName)) {
-            numeric(cli, "403", channelName + " :No such channel");
+            numeric(cli, "476", channelName + " :Bad Channel Mask");
             continue ;
         }
 
@@ -951,12 +1207,10 @@ void Server::cmdJoin(Client& cli, const Message& msg) {
 
         channel->addMember(cli, created);
         channel->removeInvitation(cli.getFildes());
-        broadcast(*channel, ":" + cli.getPrefix() + " JOIN :" + channel->getName() + "\r\n", NULL);
-        if (channel->getTopic().empty())
-            numeric(cli, "331", channel->getName() + " :No topic is set");
-        else
-            numeric(cli, "332", channel->getName() + " :" + channel->getTopic());
+        broadcast(*channel, ":" + cli.getPrefix() + " JOIN " + channel->getName() + "\r\n", NULL);
+        sendTopic(cli, *channel);
         sendNames(*channel, cli);
+        numeric(cli, "366", channel->getName() + " :End of /NAMES list.");
     }
 }
 
@@ -1002,7 +1256,7 @@ void Server::cmdPrivmsg(Client& cli, const Message& msg) {
         if (recipient[0] == '#' || recipient[0] == '&') {
             Channel* channel = findChannel(recipient);
             if (!channel) {
-                numeric(cli, "401", recipient + " :No such nick/channel");
+                numeric(cli, "403", recipient + " :No such channel");
                 continue ;
             }
             if (!channel->hasMember(cli.getFildes())) {
@@ -1117,7 +1371,7 @@ void Server::cmdInvite(Client& cli, const Message& msg) {
     channel->addInvitation(targetIt->second->getFildes());
     numeric(cli, "341", targetIt->second->getNickName() + " " + channel->getName());
     queue(*targetIt->second, ":" + cli.getPrefix() + " INVITE "
-        + targetIt->second->getNickName() + " :" + channel->getName() + "\r\n");
+        + targetIt->second->getNickName() + " " + channel->getName() + "\r\n");
 }
 
 void Server::cmdTopic(Client& cli, const Message& msg) {
@@ -1130,15 +1384,12 @@ void Server::cmdTopic(Client& cli, const Message& msg) {
         numeric(cli, "403", msg.params[0] + " :No such channel");
         return ;
     }
-    if (!channel->hasMember(cli.getFildes())) {
-        numeric(cli, "442", channel->getName() + " :You're not on that channel");
+    if (msg.params.size() == 1) {
+        sendTopic(cli, *channel);
         return ;
     }
-    if (msg.params.size() == 1) {
-        if (channel->getTopic().empty())
-            numeric(cli, "331", channel->getName() + " :No topic is set");
-        else
-            numeric(cli, "332", channel->getName() + " :" + channel->getTopic());
+    if (!channel->hasMember(cli.getFildes())) {
+        numeric(cli, "442", channel->getName() + " :You're not on that channel");
         return ;
     }
     if (channel->isTopicRestricted() && !channel->isOperator(cli.getFildes())) {
@@ -1146,25 +1397,48 @@ void Server::cmdTopic(Client& cli, const Message& msg) {
         return ;
     }
 
-    channel->setTopic(msg.params[1]);
+    unsigned long topicTime = static_cast<unsigned long>(std::time(NULL));
+    channel->setTopic(msg.params[1], cli.getPrefix(), topicTime);
     broadcast(*channel, ":" + cli.getPrefix() + " TOPIC " + channel->getName()
         + " :" + channel->getTopic() + "\r\n", NULL);
 }
 
 void Server::cmdNames(Client& cli, const Message& msg) {
+    std::vector<std::string> names;
     if (msg.params.empty()) {
         for (std::map<std::string, Channel*>::iterator it = channels_.begin();
-            it != channels_.end(); ++it) {
-            sendNames(*it->second, cli);
-        }
-        return ;
+            it != channels_.end(); ++it)
+            names.push_back(it->second->getName());
+    } else {
+        names = splitComma(msg.params[0]);
     }
-    std::vector<std::string> names = splitComma(msg.params[0]);
+
+    std::vector<Channel*> found;
     for (std::size_t i = 0; i < names.size(); i++) {
         Channel* channel = findChannel(names[i]);
-        if (channel)
-            sendNames(*channel, cli);
+        if (!channel)
+            continue ;
+        sendNames(*channel, cli);
+        found.push_back(channel);
     }
+    for (std::size_t i = 0; i < found.size(); i++) {
+        numeric(cli, "366", found[i]->getName() + " :End of /NAMES list.");
+    }
+    if (found.empty())
+        numeric(cli, "366", "* :End of /NAMES list.");
+}
+
+void Server::cmdList(Client& cli, const Message&) {
+    numeric(cli, "321", ":Channel list");
+    for (std::map<std::string, Channel*>::const_iterator it = channels_.begin();
+        it != channels_.end(); ++it) {
+        const Channel* channel = it->second;
+        std::ostringstream count;
+        count << channel->getMembers().size();
+        numeric(cli, "322", channel->getName() + " " + count.str() + " :"
+            + channel->getTopic());
+    }
+    numeric(cli, "323", ":End of LIST");
 }
 
 void Server::start(void) {
