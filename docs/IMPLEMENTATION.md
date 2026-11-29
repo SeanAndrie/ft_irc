@@ -16,6 +16,15 @@ The server supports:
 
 The implementation follows RFC 2812 message framing where practical, while preserving a small set of deliberate leniencies needed for irssi compatibility and for common `nc`-style testing.
 
+### Component documentation
+
+Class-level implementation notes are split into separate documents:
+
+- [`Server.md`](Server.md) — event loop, networking syscalls, dispatch, command handlers
+- [`Client.md`](Client.md) — per-connection state, registration flags, buffers
+- [`Channels.md`](Channels.md) — membership, topics, modes, invitations
+- [`Message.md`](Message.md) — RFC 2812 parsing, nickname validation, casemapping
+
 ---
 
 ## 2. Build and runtime
@@ -780,50 +789,81 @@ This `341` parameter order intentionally follows irssi’s `event_sent_invite` h
 
 ---
 
-## 15. irssi compatibility decisions
+## 15. irssi compatibility decisions and implementation steps
 
-Several choices were made specifically for irssi 1.4.5:
+irssi 1.4.5 was treated as the reference client. The server was adjusted at both the protocol and implementation levels so a real irssi session completes cleanly without manual repair commands.
 
-1. **Valid server hostname**
-   - The server name is `ftirc.local`, not `ft_irc`.
+### 15.1 Representative handshake
 
-2. **RFC-shaped `001`**
-   - The first numeric parameter is the nickname.
+The exact packet boundaries vary, but the observed logical exchange is:
 
-3. **ISUPPORT in `005`**
-   - Advertises channel types, prefix, channel modes, casemapping, and network.
+```text
+C -> S   CAP LS 302
+C -> S   JOIN :                         (early probe)
+S -> C   :ftirc.local CAP * LS :
 
-4. **Single-line CAP**
-   - Prevents irssi from waiting for a multiline CAP response.
+C -> S   CAP END
+C -> S   PASS testpass
+C -> S   NICK alice
+C -> S   USER alice alice 127.0.0.1 :Alice
+S -> C   :ftirc.local 451 * :You have not registered
+S -> C   :ftirc.local 001 alice :Welcome to the Internet Relay Network alice!alice@127.0.0.1
+S -> C   :ftirc.local 002 alice :Your host is ftirc.local, running version 1.0
+S -> C   :ftirc.local 003 alice :This server was created <UTC timestamp>
+S -> C   :ftirc.local 004 alice ftirc.local 1.0 i iklot
+S -> C   :ftirc.local 005 alice CHANTYPES=#& PREFIX=(o)@ CHANMODES=,k,l,imt CASEMAPPING=rfc1459 NETWORK=ftirc :are supported by this server
 
-5. **Early `451`**
-   - irssi sends `JOIN :` before registration; it receives `451` and continues.
+C -> S   MODE alice +i
+S -> C   :ftirc.local 221 alice +i
 
-6. **USER mode bit 8**
-   - irssi sends `USER user 8 * :realname`; the server enables `+i`.
+C -> S   JOIN #room
+S -> C   :alice!alice@127.0.0.1 JOIN #room
+S -> C   :ftirc.local 331 alice #room :No topic is set
+S -> C   :ftirc.local 353 alice = #room :@alice
+S -> C   :ftirc.local 366 alice #room :End of /NAMES list.
 
-7. **Post-registration `MODE alice +i`**
-   - irssi sends this after `001` when usermode is configured. The server accepts it and replies `221`.
+C -> S   MODE #room b
+S -> C   :ftirc.local 368 alice #room :End of channel ban list
+```
 
-8. **Middle parameters**
-   - `JOIN`, `NICK`, and `INVITE` client-facing messages use middle parameters, not trailing parameters.
+### 15.2 Compatibility matrix
 
-9. **Per-channel `366` on JOIN**
-   - irssi’s `event_end_of_names()` requires a real channel name to mark the channel joined.
+| irssi behavior | Server implementation | Why it matters | Implementation location |
+|---|---|---|---|
+| Rejects hostnames with `_` | Server name is `ftirc.local` | `ft_irc` is not a valid hostname for IRC identity checks | `Server` constructors (`name_`) |
+| Reads nick from the first `001` parameter | `001` starts with `<nick>` | irssi's `event_connected` uses that parameter to finalize registration | `Server::maybeWelcome()` / `Server::numeric()` |
+| Sends `CAP LS 302` before registration | `CAP` is pre-registration-safe | Client must not receive `451` for capability negotiation | `isPreRegistrationCommand()` / `Server::cmdCap()` |
+| Expects CAP answers to terminate on one line | Replies are `CAP * LS :`, `LIST :`, `NAK :...` | A multiline CAP state machine is not implemented | `Server::cmdCap()` / `capLine()` |
+| Sends an early `JOIN :` probe | `451` is emitted before `421` | irssi tolerates the correct "not registered" error but not an unknown-command error | `Server::handleCommand()` |
+| Sends a USER mode field and/or post-registration `MODE +i` | Numeric bit 8 is parsed into `invisible_ = true`; non-numeric mode words are tolerated | irssi configurations differ; the smoke log showed `USER alice alice 127.0.0.1 :Alice` followed by `MODE alice +i` | `hasInvisibleUserMode()` / `Server::cmdUser()` / `Server::cmdMode()` |
+| Receives `221` after requesting `+i` | User-mode branch returns the current mode string | Without `221`, irssi shows a failed mode change | `Server::cmdMode()` / `userModes()` |
+| Parses `JOIN`, `NICK`, and `INVITE` from middle parameters | Client-facing lines have no trailing colon | A trailing parameter changes irssi's display and event handling | `cmdJoin()`, `cmdNick()`, `cmdInvite()` |
+| Needs a real channel name in `366` | JOIN emits `366 <channel>`; bare `NAMES` with no match uses `366 *` | irssi's `event_end_of_names()` marks the channel joined only when the name matches | `Server::sendNames()`, `cmdJoin()`, `cmdNames()` |
+| Queries bans after joining | `MODE #chan b` returns empty-list `368` | Prevents a spurious `472` in the channel window | `Server::cmdMode()` |
+| Parses invite acknowledgement with `<nick> <channel>` | `341` uses irssi's order | RFC 2812 lists `<channel> <nick>`, but irssi's `event_sent_invite` expects the reverse | `Server::cmdInvite()` |
+| Needs ISUPPORT for channel features | `005` advertises `CHANTYPES`, `PREFIX`, `CHANMODES`, `CASEMAPPING`, `NETWORK` | Tells irssi which prefixes and modes are valid | `Server::maybeWelcome()` |
+| Requires CRLF and bounded lines | Every queued line is capped at 510 payload bytes plus `\r\n` | Prevents client parser errors on long topics/names | `Server::queue()` / `capLine()` |
+| Headless `/list` does not always send a command | README documents `/quote list` | Lets a tester still exercise the `321`/`322`/`323` flow | `README.md` / `Server::cmdList()` |
 
-10. **Empty ban list**
-   - `MODE #chan b` returns `368` instead of `472`.
+### 15.3 Implementation steps taken
 
-The real irssi smoke test verified:
+1. Registered `CAP` alongside `PASS`, `NICK`, `USER`, `QUIT`, `PING`, and `PONG` as pre-registration-safe.
+2. Kept CAP replies empty, single-line, and free of SASL capability advertisement.
+3. Parsed the USER mode field as a decimal bitmask before falling back to a lenient `+i` substring check, and kept the post-registration `MODE <nick> +i` path for the irssi configuration observed in the smoke log.
+4. Made `maybeWelcome()` idempotent with `Client::welcomed_` so duplicate registration commands do not resend numerics.
+5. Built every outgoing prefix from `Client::getPrefix()` instead of trusting an input prefix.
+6. Stored nicknames and channels under `toIrcLower()` keys to honour `CASEMAPPING=rfc1459`.
+7. Wrapped long `353` name lists manually in `sendNames()` while still emitting one `366` per found channel.
+8. Added the empty-ban-list shortcut before membership/operator checks so irssi's query succeeds even immediately after join.
+9. Deliberately ordered `341` parameters for irssi rather than RFC 2812.
+10. Routed all replies through `numeric()` and `queue()` to guarantee CRLF and the 510-byte payload cap.
 
-- Registration
-- `001`–`005`
-- Automatic `+i`
-- Join, names, topic, list, invite, op, kick, part
-- WHO and WHOIS
-- MOTD, LUSERS, VERSION
-- Private messaging
-- Quiet handling of bans
+### 15.4 Verification
+
+- `tests/test_irc.py` includes an irssi handshake simulation and 29 other socket-level tests.
+- A real irssi 1.4.5 two-client smoke test verified registration, `001`–`005`, the post-registration `+i` request, JOIN/NAMES/TOPIC, LIST via `/quote list`, WHO, WHOIS, INVITE, PRIVMSG, OP, PART, and QUIT.
+- Rawlogs showed no unexpected post-registration numerics and no `472` from ban-list queries.
+- Reverse-side commands such as `/list` were documented in `README.md` because headless irssi did not emit them automatically.
 
 ---
 
